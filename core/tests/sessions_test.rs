@@ -458,3 +458,72 @@ async fn a_sign_in_prompt_late_in_stderr_does_not_stop_a_working_cli() {
         "got: {events:?}"
     );
 }
+
+/// A fake CLI that answers with the number of bytes it read on stdin — and
+/// takes its prompt there, as a real adapter does for one too long to be an
+/// argument.
+struct ReadsPromptFromStdin;
+
+impl Adapter for ReadsPromptFromStdin {
+    fn provider(&self) -> Provider {
+        Provider::Gemini
+    }
+    fn cli_binary(&self) -> &'static str {
+        "sh"
+    }
+    fn build_command(&self, _req: &RunRequest) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("wc -c | tr -d ' '");
+        cmd
+    }
+    fn stdin_input(&self, req: &RunRequest) -> Option<String> {
+        Some(req.prompt.clone())
+    }
+    fn parse_final(&self, full_output: &str) -> Vec<AgentEvent> {
+        consilium::adapters::gemini::GeminiAdapter.parse_final(full_output)
+    }
+}
+
+fn long_req(bytes: usize) -> RunRequest {
+    RunRequest {
+        prompt: "x".repeat(bytes),
+        ..req()
+    }
+}
+
+/// Regression (0.2.3): a prompt of 128 KiB or more cannot be an argument —
+/// Linux fails the spawn with "Argument list too long" — so a council's
+/// review and synthesis stages never started. Well past that size, and past
+/// the pipe's buffer, the whole prompt must arrive on stdin.
+#[tokio::test]
+async fn a_prompt_too_long_for_the_command_line_arrives_whole_on_stdin() {
+    let bytes = 1024 * 1024;
+    let handle = sessions::spawn(Arc::new(ReadsPromptFromStdin), long_req(bytes)).unwrap();
+    let events = collect(handle).await;
+    assert!(
+        matches!(
+            first_terminal(&events),
+            Some(AgentEvent::Completed { result: Some(count) }) if *count == bytes.to_string()
+        ),
+        "got: {events:?}"
+    );
+}
+
+/// A CLI whose adapter has no stdin path is told so before the spawn, in
+/// words that name the limit — not left to the OS's error.
+#[tokio::test]
+async fn a_prompt_too_long_for_a_cli_without_a_stdin_path_is_refused() {
+    let adapter = NonStreamingCli {
+        script: "echo 'never runs'",
+    };
+    let err = sessions::spawn(
+        Arc::new(adapter),
+        long_req(consilium::adapters::MAX_ARG_PROMPT_BYTES + 1),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("more than sh can take on its command line"),
+        "got: {err}"
+    );
+}

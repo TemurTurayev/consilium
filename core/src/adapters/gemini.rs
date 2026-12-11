@@ -63,8 +63,24 @@ impl Adapter for GeminiAdapter {
 
     fn build_command(&self, req: &RunRequest) -> Command {
         let mut cmd = Command::new(self.cli_binary());
-        // `agy -p` runs a single prompt non-interactively and prints the answer.
-        cmd.arg("-p").arg(&req.prompt);
+        if req.prompt_fits_argv() {
+            // `agy -p` runs a single prompt non-interactively and prints the answer.
+            cmd.arg("-p").arg(&req.prompt);
+        } else {
+            // A prompt too long for the command line. agy has no plain "read
+            // the prompt from stdin": `-p` always wants a value. Its stream
+            // mode does read stdin — one NDJSON message per line, a turn for
+            // each — and requires stream-json output with it; `-p ""` selects
+            // print mode with no prompt of its own. See `stdin_input` for the
+            // message and `parse_final` for the output. Verified against agy
+            // 1.5.16 (2026-12-11).
+            cmd.arg("--input-format")
+                .arg("stream-json")
+                .arg("--output-format")
+                .arg("stream-json")
+                .arg("-p")
+                .arg("");
+        }
         if let Some(model) = req.explicit_model() {
             cmd.arg("--model").arg(model);
         }
@@ -79,12 +95,29 @@ impl Adapter for GeminiAdapter {
         cmd
     }
 
+    fn stdin_input(&self, req: &RunRequest) -> Option<String> {
+        if req.prompt_fits_argv() {
+            return None;
+        }
+        // The one message of agy's stream input: a user turn.
+        let message = serde_json::json!({
+            "event": "user",
+            "message": { "role": "user", "content": req.prompt },
+        });
+        Some(format!("{message}\n"))
+    }
+
     fn parse_final(&self, full_output: &str) -> Vec<AgentEvent> {
         let trimmed = full_output.trim();
         if trimmed.is_empty() {
             return vec![AgentEvent::Failed {
                 error: "agy (antigravity) produced no output".into(),
             }];
+        }
+        // Stream mode (a prompt sent on stdin): the answer is the `response`
+        // of the closing `result` event, not the raw output.
+        if let Some(result) = stream_result(trimmed) {
+            return result;
         }
         // `agy -p` emits a plain-text response (possibly with markdown). Consilium
         // captures the actual file changes separately via git diff, so the text is
@@ -98,6 +131,48 @@ impl Adapter for GeminiAdapter {
             },
         ]
     }
+}
+
+/// The events for agy's stream-json output, or `None` when `output` is not
+/// stream output at all (the plain text of an ordinary `agy -p`). Stream
+/// output is one JSON object per line, each naming its `event`; the last
+/// `result` event carries the whole answer and whether the turn succeeded.
+fn stream_result(output: &str) -> Option<Vec<AgentEvent>> {
+    let events: Vec<serde_json::Value> = output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter(|v| v["event"].is_string())
+        .collect();
+    // Plain text can hold a JSON line of its own; only output that opens with
+    // an event is the stream.
+    let first_line = output.lines().find(|line| !line.trim().is_empty())?;
+    let opens_with_event = serde_json::from_str::<serde_json::Value>(first_line.trim())
+        .is_ok_and(|v| v["event"].is_string());
+    if !opens_with_event {
+        return None;
+    }
+    let Some(result) = events.iter().rev().find(|v| v["event"] == "result") else {
+        return Some(vec![AgentEvent::Failed {
+            error: "agy (antigravity) ended its stream without a result".into(),
+        }]);
+    };
+    let result = &result["result"];
+    let response = result["response"].as_str().unwrap_or_default().trim();
+    if result["status"] != "SUCCESS" || response.is_empty() {
+        let error = match result["error"].as_str() {
+            Some(error) if !error.is_empty() => error.to_string(),
+            _ => "agy (antigravity) produced no answer".to_string(),
+        };
+        return Some(vec![AgentEvent::Failed { error }]);
+    }
+    Some(vec![
+        AgentEvent::Message {
+            text: response.to_string(),
+        },
+        AgentEvent::Completed {
+            result: Some(response.to_string()),
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -242,5 +317,83 @@ mod tests {
             GeminiAdapter.classify_failure(&error),
             FailureKind::Transient
         );
+    }
+
+    /// Real agy 1.5.16 stream output for a prompt sent on stdin (recorded
+    /// 2026-12-11; the tool list of the `init` event is shortened).
+    const STREAM_OUTPUT: &str = r#"{"event":"init","conversation_id":"b07dd117","init":{"cwd":"/tmp","tools":["ask_permission"]}}
+{"event":"step_update","step_update":{"conversation_id":"b07dd117","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"b07dd117","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"PONG\n","duration_seconds":1.72}}
+{"event":"result","result":{"conversation_id":"b07dd117","status":"SUCCESS","response":"PONG\n","duration_seconds":1.75,"num_turns":1,"usage":{"input_tokens":2063,"output_tokens":25,"thinking_tokens":22,"cache_read_tokens":7894,"total_tokens":2088}}}
+"#;
+
+    /// Real agy 1.5.16 stream output for a turn that failed (same recording).
+    const STREAM_ERROR: &str = r#"{"event":"init","conversation_id":"2e3741f9","init":{"cwd":"/tmp","tools":[]}}
+{"event":"result","result":{"conversation_id":"2e3741f9","status":"ERROR","response":"","error":"stream input \"user\" message is missing the \"message\" field","duration_seconds":0,"num_turns":0,"finished_reason":"error"}}
+"#;
+
+    #[test]
+    fn stream_output_yields_the_response_of_its_result() {
+        let events = GeminiAdapter.parse_final(STREAM_OUTPUT);
+        assert!(matches!(&events[0], AgentEvent::Message { text } if text == "PONG"));
+        assert!(matches!(
+            events.last().unwrap(),
+            AgentEvent::Completed { result: Some(r) } if r == "PONG"
+        ));
+    }
+
+    #[test]
+    fn a_failed_stream_turn_reports_agys_own_error() {
+        let events = GeminiAdapter.parse_final(STREAM_ERROR);
+        assert!(matches!(
+            &events[0],
+            AgentEvent::Failed { error } if error.contains("missing the \"message\" field")
+        ));
+    }
+
+    #[test]
+    fn a_stream_cut_off_before_its_result_is_a_failure() {
+        let cut = STREAM_OUTPUT.lines().next().unwrap();
+        let events = GeminiAdapter.parse_final(cut);
+        assert!(matches!(&events[0], AgentEvent::Failed { .. }));
+    }
+
+    /// An ordinary answer that quotes JSON — even an event — is still text.
+    #[test]
+    fn plain_text_that_holds_json_stays_plain_text() {
+        let text = "Here is the line:\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"no\"}}";
+        let events = GeminiAdapter.parse_final(text);
+        assert!(matches!(
+            events.last().unwrap(),
+            AgentEvent::Completed { result: Some(r) } if r == text
+        ));
+    }
+
+    #[test]
+    fn a_long_prompt_switches_agy_to_stream_mode() {
+        let req = RunRequest {
+            prompt: "x".repeat(crate::adapters::MAX_ARG_PROMPT_BYTES + 1),
+            model: Some("gemini-4-neon-high".into()),
+            cwd: std::env::temp_dir(),
+            advisory: false,
+            write: true,
+        };
+        let args: Vec<String> = GeminiAdapter
+            .build_command(&req)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"]));
+        assert!(args.windows(2).any(|w| w == ["-p", ""]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-neon-high"]));
+        assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 }

@@ -28,9 +28,19 @@ impl Adapter for CodexAdapter {
         if let Some(model) = req.explicit_model() {
             cmd.arg("-m").arg(model);
         }
-        cmd.arg(&req.prompt);
+        // A prompt too long for the command line is read from stdin instead:
+        // `codex exec -` takes its instructions from there.
+        if req.prompt_fits_argv() {
+            cmd.arg(&req.prompt);
+        } else {
+            cmd.arg("-");
+        }
         cmd.current_dir(&req.cwd);
         cmd
+    }
+
+    fn stdin_input(&self, req: &RunRequest) -> Option<String> {
+        (!req.prompt_fits_argv()).then(|| req.prompt.clone())
     }
 
     fn classify_failure(&self, error: &str) -> FailureKind {
