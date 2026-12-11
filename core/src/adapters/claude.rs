@@ -25,9 +25,13 @@ impl Adapter for ClaudeAdapter {
     fn build_command(&self, req: &RunRequest) -> Command {
         let mut cmd = Command::new(self.cli_binary());
         // --verbose is required for stream-json to emit the system/init line
-        cmd.arg("-p")
-            .arg(&req.prompt)
-            .arg("--output-format")
+        cmd.arg("-p");
+        // A prompt too long for the command line is read from stdin instead:
+        // `claude -p` with no prompt argument takes it from there.
+        if req.prompt_fits_argv() {
+            cmd.arg(&req.prompt);
+        }
+        cmd.arg("--output-format")
             .arg("stream-json")
             .arg("--verbose");
         if let Some(model) = req.explicit_model() {
@@ -56,6 +60,10 @@ impl Adapter for ClaudeAdapter {
         }
         cmd.current_dir(&req.cwd);
         cmd
+    }
+
+    fn stdin_input(&self, req: &RunRequest) -> Option<String> {
+        (!req.prompt_fits_argv()).then(|| req.prompt.clone())
     }
 
     fn classify_failure(&self, error: &str) -> FailureKind {

@@ -3,7 +3,7 @@ use crate::event::AgentEvent;
 use crate::reaper::Reaper;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
@@ -165,6 +165,19 @@ pub fn spawn_with_secrets(
     let (tx, rx) = mpsc::channel::<AgentEvent>(256);
     let id = next_session_id(adapter.provider().as_str());
 
+    // A prompt too long to be an argument reaches the CLI on stdin, if its
+    // adapter knows how. One that does not is refused here, in plain words:
+    // the spawn would fail anyway, with the OS's "Argument list too long".
+    let stdin_input = adapter.stdin_input(&req);
+    if stdin_input.is_none() && !req.prompt_fits_argv() {
+        anyhow::bail!(
+            "the prompt is {} bytes, more than {} can take on its command line ({} bytes at most)",
+            req.prompt.len(),
+            adapter.cli_binary(),
+            crate::adapters::MAX_ARG_PROMPT_BYTES
+        );
+    }
+
     let mut cmd = adapter.build_command(&req);
     // A process started by a desktop app has no shell profile, hence none of
     // the credentials a terminal exports: hand the CLI the saved ones it is
@@ -180,14 +193,31 @@ pub fn spawn_with_secrets(
     let mut reaper = Reaper::fence(&mut cmd);
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(if stdin_input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         // So that aborting the reader task (on timeout/cancel) SIGKILLs the child
         // instead of orphaning it — see SessionHandle::task and run_to_completion.
         .kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn {}: {e}", adapter.cli_binary()))?;
     reaper.watch(child.id());
+    if let Some(input) = stdin_input {
+        let mut stdin = child.stdin.take().expect("stdin piped for a prompt");
+        // Written from its own task: a prompt larger than the pipe's buffer
+        // would otherwise block here until the CLI reads it, while the CLI's
+        // output — read by `run_session` — goes unread. Dropping `stdin` at
+        // the end closes it, which is how the CLI learns the prompt is whole.
+        // A CLI that exits without reading (a bad flag, say) breaks the pipe;
+        // its exit status and stderr report that failure, not this write.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
     tracing::info!(session = %id, provider = adapter.provider().as_str(), "session spawned");
 
     let task = tokio::spawn(run_session(adapter, child, reaper, tx, id.clone()));

@@ -38,7 +38,21 @@ pub struct RunRequest {
 /// tier. Valid anywhere a model is configured (`"model": "default"`).
 pub const CLI_DEFAULT_MODEL: &str = "default";
 
+/// The longest prompt, in bytes, that is handed to a CLI as an argument.
+/// Linux refuses to start a process with a single argument of 128 KiB or more
+/// (`MAX_ARG_STRLEN`; the spawn fails with "Argument list too long"), and a
+/// council's review and synthesis prompts — every member's answer in one text
+/// — pass that easily. A longer prompt goes to the CLI on stdin instead (see
+/// [`Adapter::stdin_input`]). Kept well under the limit: the rest of the
+/// command line and the environment share the same budget.
+pub const MAX_ARG_PROMPT_BYTES: usize = 96 * 1024;
+
 impl RunRequest {
+    /// Whether the prompt is short enough to be a command-line argument.
+    pub fn prompt_fits_argv(&self) -> bool {
+        self.prompt.len() <= MAX_ARG_PROMPT_BYTES
+    }
+
     /// The model to name on the provider CLI's command line, or `None` to let
     /// the CLI choose — when no model was requested or it is
     /// [`CLI_DEFAULT_MODEL`]. Every adapter reads the model through this.
@@ -85,6 +99,17 @@ pub trait Adapter: Send + Sync {
         &[]
     }
     fn build_command(&self, req: &RunRequest) -> tokio::process::Command;
+    /// What to write to the CLI's stdin for this request, if anything. An
+    /// adapter returns the prompt here (in whatever form its CLI reads) when
+    /// the prompt does not fit the command line — see
+    /// [`RunRequest::prompt_fits_argv`] — and builds its command to match.
+    /// `sessions::spawn` writes it and closes stdin. Default: nothing; such a
+    /// CLI can only take a prompt that fits, and a longer one is refused
+    /// before the spawn.
+    fn stdin_input(&self, req: &RunRequest) -> Option<String> {
+        let _ = req;
+        None
+    }
     /// Streaming providers: one stdout line → zero or more events.
     fn parse_line(&self, line: &str) -> Vec<AgentEvent> {
         let _ = line;
@@ -272,5 +297,73 @@ mod tests {
         ));
         let failure = sign_in_failure("codex", PROMPT);
         assert!(!asked_to_sign_in("codex", &[], &failure));
+    }
+
+    fn long_request() -> RunRequest {
+        RunRequest {
+            prompt: "я".repeat(MAX_ARG_PROMPT_BYTES),
+            ..request(None)
+        }
+    }
+
+    #[test]
+    fn a_short_prompt_is_an_argument_and_nothing_goes_to_stdin() {
+        for adapter in all_adapters() {
+            let args = args_for(adapter.as_ref(), None);
+            assert!(args.iter().any(|a| a == "hi"), "{}", adapter.cli_binary());
+            assert_eq!(
+                adapter.stdin_input(&request(None)),
+                None,
+                "{}",
+                adapter.cli_binary()
+            );
+        }
+    }
+
+    /// Regression (0.2.3): a council's review prompt — six long answers in one
+    /// text — was passed as an argument and every spawn failed with
+    /// "Argument list too long (os error 7)".
+    #[test]
+    fn a_long_prompt_goes_to_stdin_and_never_onto_the_command_line() {
+        let req = long_request();
+        for adapter in [
+            Arc::new(claude::ClaudeAdapter) as Arc<dyn Adapter>,
+            Arc::new(codex::CodexAdapter),
+            Arc::new(gemini::GeminiAdapter),
+        ] {
+            let cli = adapter.cli_binary();
+            let command = adapter.build_command(&req);
+            let longest = command
+                .as_std()
+                .get_args()
+                .map(|a| a.len())
+                .max()
+                .unwrap_or(0);
+            assert!(longest < 1024, "{cli} still carries the prompt: {longest}");
+            let input = adapter.stdin_input(&req).unwrap_or_default();
+            assert!(input.contains(&"я".repeat(64)), "{cli}");
+        }
+    }
+
+    #[test]
+    fn agys_stdin_input_is_one_line_of_its_stream_format() {
+        let req = RunRequest {
+            prompt: format!("line one\nline \"two\"{}", "x".repeat(MAX_ARG_PROMPT_BYTES)),
+            ..request(None)
+        };
+        let input = gemini::GeminiAdapter.stdin_input(&req).unwrap();
+        assert!(input.ends_with('\n'));
+        assert_eq!(input.trim_end().lines().count(), 1);
+        let message: serde_json::Value = serde_json::from_str(input.trim_end()).unwrap();
+        assert_eq!(message["event"], "user");
+        assert_eq!(message["message"]["role"], "user");
+        assert_eq!(message["message"]["content"], req.prompt);
+    }
+
+    /// grok has no verified way to read a prompt from stdin: it keeps the
+    /// argument, and `sessions::spawn` refuses the prompt it cannot take.
+    #[test]
+    fn a_cli_with_no_stdin_path_offers_none() {
+        assert_eq!(grok::GrokAdapter.stdin_input(&long_request()), None);
     }
 }
