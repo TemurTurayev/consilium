@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Subtask {
     pub id: u32,
     #[serde(default)]
@@ -248,6 +248,10 @@ pub async fn run_conduct(
         .and_then(|s| s.history_base)
         .map(|base| crate::standings::load(&base, Some(Duration::from_secs(90 * 86400))))
         .unwrap_or_default();
+    let mut knowledge = super::team_context::Context::default();
+    let snapshots = enabled
+        .then(|| super::changes::TreeSnapshots::open(&cwd))
+        .transpose()?;
     let mut discussion = team::Discussion::default();
     let pool = team::Pool {
         path: &cwd,
@@ -457,12 +461,13 @@ pub async fn run_conduct(
                 let mut subtask_authors: Vec<ModelFamily> = Vec::new();
                 let mut supervisor_entries: Vec<serde_json::Value> = Vec::new();
 
+                let baseline = snapshots.as_ref().map(|s| s.take()).transpose()?;
                 let original_prompt = subtask.prompt.clone();
                 let mut previous_changes = String::new();
                 // Cross-subtask ledger: folded status of the prior finished subtasks.
                 // Stable for this whole subtask — `subtask_entries` only grows at the
                 // terminal sites, which end this iteration.
-                let ledger_str = mem_ledger(mem_on, &subtask_entries, ledger_cap);
+                let ledger_str = mem_ledger(mem_on && !enabled, &subtask_entries, ledger_cap);
                 // Worker blackboard (read-only inheritance, INITIAL prompt only): the
                 // mechanical roster of prior finished subtasks + files this run touched.
                 let changed_this_run: Vec<String> = capture_changed_files(&cwd)
@@ -470,8 +475,12 @@ pub async fn run_conduct(
                     .into_iter()
                     .filter(|f| !run_start_files.contains(f))
                     .collect();
-                let blackboard =
-                    mem_blackboard(mem_on, &subtask_entries, &changed_this_run, ledger_cap);
+                let blackboard = mem_blackboard(
+                    mem_on && !enabled,
+                    &subtask_entries,
+                    &changed_this_run,
+                    ledger_cap,
+                );
                 let mut current_prompt =
                     prompts::conduct_initial(&original_prompt, blackboard.as_deref());
                 // P1.5 stagnation: fingerprints of prior attempts this subtask, to detect
@@ -493,22 +502,31 @@ pub async fn run_conduct(
                         if a != b {
                             team::post(subtask, &workers[a].label, "isolated", &why);
                             team::post(other, &workers[b].label, "isolated", &why2);
+                            let prepare = |t: &Subtask| {
+                                team::brief(&prompts::conduct_initial(
+                                    &knowledge.project(
+                                        t,
+                                        task,
+                                        context,
+                                        &operator_notes,
+                                        &discussion.open,
+                                    ),
+                                    None,
+                                ))
+                            };
+                            let first = prepare(subtask);
+                            let second = prepare(other);
+                            for (t, prompt) in [(subtask, &first), (other, &second)] {
+                                if super::team_context::conflicting_rules(prompt) {
+                                    let reason=format!("Conflicting RULE values at #{}. Resolve before continuing.",t.id);
+                                    team::post(t, "Consilium", "blocked", &reason);
+                                    halted = Some(reason);
+                                    break 'plan;
+                                }
+                            }
                             let (left, right) = tokio::join!(
-                                pool.draft(
-                                    &workers[a],
-                                    team::brief(subtask.id, &current_prompt, &operator_notes)
-                                ),
-                                pool.draft(
-                                    &workers[b],
-                                    team::brief(
-                                        other.id,
-                                        &prompts::conduct_initial(
-                                            &other.prompt,
-                                            blackboard.as_deref()
-                                        ),
-                                        &operator_notes
-                                    )
-                                )
+                                pool.draft(&workers[a], first),
+                                pool.draft(&workers[b], second)
                             );
                             pending.insert(subtask_idx, (a, left, operator_notes.len()));
                             pending.insert(wave[1], (b, right, operator_notes.len()));
@@ -533,6 +551,16 @@ pub async fn run_conduct(
                     }
                     // ── 2a: route ────────────────────────────────────────────────────
                     let mut draft = pending.remove(&subtask_idx);
+                    let discarded = draft
+                        .as_ref()
+                        .and_then(|(_, r, _)| r.as_ref().ok())
+                        .map(|d| {
+                            (
+                                d.pending_summary(),
+                                d.result.model_used.clone(),
+                                d.result.outcome.final_text.clone(),
+                            )
+                        });
                     if let Some((idx, _, count)) = &draft {
                         if team::transfer_requested(subtask.id, &operator_notes[*count..]) {
                             previous = Some(*idx);
@@ -592,10 +620,43 @@ pub async fn run_conduct(
                         Ok(r)
                     } else {
                         let prompt = if enabled {
-                            team::brief(subtask.id, &current_prompt, &operator_notes)
+                            if let Some((summary, author, report)) = discarded {
+                                knowledge.report(subtask.id, &author, &report);
+                                let thesis = discussion.report(subtask, &author, &report);
+                                knowledge
+                                    .handoffs
+                                    .insert(subtask.id, format!("{summary}\n{thesis}"));
+                                team::post(
+                                    subtask,
+                                    &worker_label,
+                                    "working",
+                                    "Restarting from the current workspace",
+                                );
+                            }
+                            let projection = knowledge.project(
+                                subtask,
+                                task,
+                                context,
+                                &operator_notes,
+                                &discussion.open,
+                            );
+                            if attempt_num == 0 {
+                                team::brief(&prompts::conduct_initial(&projection, None))
+                            } else {
+                                team::brief(&format!("{current_prompt}\n{projection}"))
+                            }
                         } else {
                             current_prompt.clone()
                         };
+                        if enabled && super::team_context::conflicting_rules(&prompt) {
+                            let reason = format!(
+                                "Conflicting RULE values at #{}. Resolve before continuing.",
+                                subtask.id
+                            );
+                            team::post(subtask, "Consilium", "blocked", &reason);
+                            halted = Some(reason);
+                            break 'plan;
+                        }
                         let cwd2 = cwd.clone();
                         run_with_failover(
                             &worker.ladder,
@@ -626,6 +687,7 @@ pub async fn run_conduct(
                         Err(e) => (String::new(), Some(e.to_string()), None),
                     };
                     let worker_text = if enabled && worker_rung.is_some() {
+                        knowledge.report(subtask.id, &actual, &worker_text);
                         discussion.report(subtask, &actual, &worker_text)
                     } else {
                         worker_text
@@ -637,6 +699,10 @@ pub async fn run_conduct(
                     if let Some(err_msg) = worker_failed_msg {
                         if enabled {
                             team::post(subtask, &worker_label, "blocked", &err_msg);
+                            knowledge.handoffs.insert(subtask.id,format!("{worker_label} failed before verification. Inspect partial edits."));
+                            if let (Some(s), Some(before)) = (&snapshots, &baseline) {
+                                previous_changes = s.changes_between(before, &s.take()?)?;
+                            }
                         }
                         // All worker rungs failed — counts as a rework attempt.
                         // No verify ran because the worker itself failed.
@@ -678,7 +744,25 @@ pub async fn run_conduct(
 
                     // ── 2c: capture changes ─────────────────────────────────────────
                     // Capture failure is an infrastructure fault — propagate loudly.
-                    let changes = capture_changes(&cwd)?;
+                    let changes = match (&snapshots, &baseline) {
+                        (Some(s), Some(before)) => s.changes_between(before, &s.take()?)?,
+                        _ => capture_changes(&cwd)?,
+                    };
+                    if enabled
+                        && super::team_context::quotes_restricted(
+                            Some(subtask.id),
+                            &changes,
+                            &operator_notes,
+                        )
+                    {
+                        let reason = format!(
+                            "Possible restricted quotation in changes for #{}. Inspect locally.",
+                            subtask.id
+                        );
+                        team::post(subtask, "Consilium", "blocked", &reason);
+                        halted = Some(reason);
+                        break 'plan;
+                    }
                     previous_changes = changes.clone();
 
                     // ── 2c2: verify (build/test/lint) ───────────────────────────────
@@ -699,13 +783,56 @@ pub async fn run_conduct(
 
                     // History of PRIOR attempts (the current round isn't recorded until
                     // after evaluation), for the supervisor + conductor evaluation.
+                    let scoped = if enabled {
+                        if changes.contains("[truncated]")
+                            || verify_outcome.summary.contains("[truncated]")
+                        {
+                            knowledge.record(
+                                subtask.id,
+                                "[truncated] Read changed files directly before accepting.".into(),
+                            );
+                        }
+                        let mut t = subtask.clone();
+                        t.prompt = knowledge.project(
+                            subtask,
+                            task,
+                            context,
+                            &operator_notes,
+                            &discussion.open,
+                        );
+                        t
+                    } else {
+                        subtask.clone()
+                    };
+                    if enabled && super::team_context::conflicting_rules(&scoped.prompt) {
+                        let reason = format!(
+                            "Conflicting RULE values at #{}. Resolve before continuing.",
+                            subtask.id
+                        );
+                        team::post(subtask, &actual, "blocked", &reason);
+                        halted = Some(reason);
+                        subtask_entries.push(build_subtask_entry(
+                            subtask.id,
+                            &subtask.title,
+                            "halted",
+                            &attempts,
+                            &supervisor_entries,
+                        ));
+                        break 'plan;
+                    }
                     let prior_history = mem_history(mem_on, &attempts, hist_cap);
 
                     // ── 2d: supervisor gate ─────────────────────────────────────────
                     let supervisor_note: Option<String>;
                     if let Some(ref sup) = supervisor {
-                        let progress =
-                            build_progress(task, &plan.subtasks, &completed, subtask, &changes);
+                        let progress = if enabled {
+                            format!(
+                                "{}\n{changes}\nChecks: {}",
+                                scoped.prompt, verify_outcome.summary
+                            )
+                        } else {
+                            build_progress(task, &plan.subtasks, &completed, subtask, &changes)
+                        };
                         let sup_result = {
                             let prompt = prompts::supervisor_gate(
                                 task,
@@ -791,14 +918,19 @@ pub async fn run_conduct(
                     };
                     let eval_fo = {
                         let prompt = prompts::conduct_evaluation(
-                            &subtask.prompt,
+                            &scoped.prompt,
                             &changes,
-                            &worker_text,
+                            if enabled {
+                                "See task evidence above."
+                            } else {
+                                &worker_text
+                            },
                             verify_summary_for_prompt,
                             supervisor_note.as_deref(),
                             ledger_str.as_deref(),
                             prior_history.as_deref(),
-                            mem_operator_notes(mem_on, &operator_notes, ledger_cap).as_deref(),
+                            mem_operator_notes(mem_on && !enabled, &operator_notes, ledger_cap)
+                                .as_deref(),
                         );
                         let cwd2 = cwd.clone();
                         run_with_failover(
@@ -857,6 +989,23 @@ pub async fn run_conduct(
                     if enabled {
                         team::post(subtask, &actual, "verification", verify_status);
                     }
+                    if enabled && evaluation.decision != EvalDecision::Accept {
+                        knowledge.record(
+                            subtask.id,
+                            format!(
+                                "Decision {:?}: {} · checks {verify_status}",
+                                evaluation.decision, evaluation.feedback
+                            ),
+                        );
+                        knowledge.handoffs.insert(
+                            subtask.id,
+                            format!(
+                                "{actual}: {}\nChecks: {verify_status}\n{}",
+                                worker_text.lines().next().unwrap_or_default(),
+                                verify_outcome.summary
+                            ),
+                        );
+                    }
                     let decision_str = match evaluation.decision {
                         EvalDecision::Accept => "accept",
                         EvalDecision::Rework => "rework",
@@ -880,9 +1029,15 @@ pub async fn run_conduct(
                             // on its decision, keeping this arm flat.
                             let decision = match reviewer {
                                 Some(ref rev) => {
+                                    let mut review_task = scoped.clone();
+                                    if enabled {
+                                        review_task.prompt.push_str(&format!(
+                                            "\nChecks: {verify_summary_for_prompt}"
+                                        ));
+                                    }
                                     run_review_gate(
                                         &changes,
-                                        subtask,
+                                        &review_task,
                                         rev,
                                         arbiter.as_ref(),
                                         ReviewPolicy {
@@ -908,6 +1063,19 @@ pub async fn run_conduct(
                                 None => GateDecision::Accept,
                             };
 
+                            if enabled
+                                && matches!(
+                                    decision,
+                                    GateDecision::Accept | GateDecision::Ship { .. }
+                                )
+                            {
+                                knowledge.accept(
+                                    subtask,
+                                    &evaluation.feedback,
+                                    &changes,
+                                    verify_status,
+                                );
+                            }
                             match decision {
                                 GateDecision::Accept => {
                                     completed.push(subtask.id);
@@ -942,6 +1110,9 @@ pub async fn run_conduct(
                                     continue 'next_subtask;
                                 }
                                 GateDecision::Rework { findings } => {
+                                    if enabled {
+                                        knowledge.handoffs.insert(subtask.id,format!("Review rejected {actual}. Checks: {verify_status}\n{}",verify_outcome.summary));
+                                    }
                                     // Not yet exhausted — rework with review findings.
                                     let history = mem_history(mem_on, &attempts, hist_cap);
                                     current_prompt = prompts::conduct_rework(
@@ -1052,14 +1223,27 @@ pub async fn run_conduct(
             format!("completed ids: {:?}\n{ledger}", completed)
         };
         let replan_fo = {
-            let reason = reason.clone();
-            let completed_summary = completed_summary.clone();
+            let reason = if enabled
+                && super::team_context::quotes_restricted(None, &reason, &operator_notes)
+            {
+                "Restricted failure details withheld".into()
+            } else {
+                reason.clone()
+            };
+            let planning_notes = if enabled {
+                Some(super::team_context::planning_notes(
+                    &operator_notes,
+                    &discussion.open,
+                ))
+            } else {
+                mem_operator_notes(mem_on, &operator_notes, ledger_cap)
+            };
             let prompt = prompts::conduct_replan(
                 task,
                 context,
                 &completed_summary,
                 &reason,
-                mem_operator_notes(mem_on, &operator_notes, ledger_cap).as_deref(),
+                planning_notes.as_deref(),
             );
             let cwd2 = cwd.clone();
             run_with_failover(

@@ -19,3 +19,25 @@ it('shows only the current owner and retains the handoff and operator note', () 
   expect(state.chat).toHaveLength(3)
   expect(state.chat[1].text).toContain('Retry')
 })
+
+it('explains expanded context without changing the owner or status', () => {
+  const task = {
+    type: 'team_update' as const,
+    id: 5,
+    title: 'Export',
+    status: 'working',
+    owner: 'codex',
+    detail: 'low usage',
+  }
+  const state = board([
+    task,
+    {
+      ...task,
+      owner: 'Consilium',
+      status: 'context',
+      detail: 'Expanded allowed context: risk or ambiguity',
+    },
+  ])
+  expect(state.tasks).toEqual([task])
+  expect(state.chat.at(-1)?.text).toContain('risk or ambiguity')
+})

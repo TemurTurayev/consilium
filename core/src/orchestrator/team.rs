@@ -133,6 +133,18 @@ pub struct Draft {
     pub result: FailoverResult,
 }
 impl Draft {
+    pub fn pending_summary(&self) -> String {
+        let paths = String::from_utf8_lossy(&self.patch)
+            .lines()
+            .filter(|s| s.starts_with("diff --git "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{} draft discarded, NOT applied or verified. Proposed files: {paths}",
+            self.result.model_used
+        )
+    }
+
     pub fn apply(self, path: &Path) -> Result<FailoverResult> {
         ensure!(
             String::from_utf8(git(path, &["rev-parse", "HEAD"])?)?.trim() == self.base,
@@ -210,22 +222,19 @@ pub fn transfer_requested(id: u32, notes: &[String]) -> bool {
     notes.iter().any(|note| note.trim() == command)
 }
 
-pub fn relevant(id: u32, note: &str) -> bool {
+pub fn target(note: &str) -> Option<u32> {
     note.split_whitespace()
         .next()
         .and_then(|s| s.strip_prefix('#'))
-        .and_then(|s| s.parse::<u32>().ok())
-        .is_none_or(|target| target == id)
+        .and_then(|s| s.trim_end_matches(':').parse::<u32>().ok())
 }
 
-pub fn brief(id: u32, prompt: &str, notes: &[String]) -> String {
-    let note = notes
-        .iter()
-        .rev()
-        .find(|s| relevant(id, s) && !transfer_requested(id, std::slice::from_ref(*s)))
-        .map(|s| s.chars().take(400).collect::<String>())
-        .unwrap_or_default();
-    format!("{prompt}\nOperator: {note}\nReport one short thesis. Optional second line to conductor only for a NEW risk, improvement, disagreement or uncertainty. Prefix it RISK:, IDEA:, DISAGREE: or UNSURE:. Max 80 words. No repetition.")
+pub fn relevant(id: u32, note: &str) -> bool {
+    target(note).is_none_or(|target| target == id)
+}
+
+pub fn brief(prompt: &str) -> String {
+    format!("{prompt}\nReport one short thesis. Optional second line to conductor only for a NEW risk, improvement, disagreement or uncertainty. Prefix it RISK:, IDEA:, DISAGREE: or UNSURE:. Use RULE key=value for binding shared decisions only. Max 80 words. No repetition.")
 }
 
 #[derive(Default)]
@@ -237,18 +246,17 @@ impl Discussion {
     pub fn report(&mut self, t: &Subtask, owner: &str, text: &str) -> String {
         let mut thesis = String::new();
         let mut summary = String::new();
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(2)
-        {
-            let detail: String = line.chars().take(240).collect();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let detail = line.to_string();
             if ["RISK:", "IDEA:", "DISAGREE:", "UNSURE:"]
                 .iter()
                 .any(|tag| detail.starts_with(tag))
             {
-                if self.open.iter().any(|s| s.ends_with(&detail)) {
+                if self
+                    .open
+                    .iter()
+                    .any(|s| s.starts_with(&format!("#{} ", t.id)) && s.ends_with(&detail))
+                {
                     continue;
                 }
                 self.open.push(format!("#{} {owner}: {detail}", t.id));
@@ -259,11 +267,11 @@ impl Discussion {
                 }
                 self.used += detail.len();
             } else if thesis.is_empty() {
-                thesis = detail.clone();
+                thesis = detail.chars().take(240).collect();
             } else {
                 continue;
             }
-            summary.push_str(&detail);
+            summary.extend(detail.chars().take(240));
             summary.push('\n');
         }
         post(

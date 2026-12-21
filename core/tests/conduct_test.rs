@@ -4712,18 +4712,22 @@ async fn team_pair_integrates_and_retries_conflicts() {
                 ok(),
             ],
         ));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let worker = |name: &str, file: &str| {
             solo_worker(
                 name,
                 Provider::Codex,
                 name,
-                Arc::new(ScriptedAdapter {
-                    pre_script: format!("echo {name} >> {file}; pwd >> {name}.cwd"),
-                    ..ScriptedAdapter::ok_with_text(
-                        Provider::Codex,
-                        "done\nRISK: check permissions",
-                    )
-                }),
+                Arc::new(RecordingAdapter::new(
+                    ScriptedAdapter {
+                        pre_script: format!("echo {name} >> {file}; pwd >> {name}.cwd"),
+                        ..ScriptedAdapter::ok_with_text(
+                            Provider::Codex,
+                            "done\nRISK: check permissions",
+                        )
+                    },
+                    requests.clone(),
+                )),
             )
         };
         let deps = ConductDeps {
@@ -4768,6 +4772,14 @@ async fn team_pair_integrates_and_retries_conflicts() {
         assert_eq!(out.completed, vec![1, 2]);
         let read = |file: &str| std::fs::read_to_string(repo.path().join(file)).unwrap();
         if handoff {
+            let log = requests.lock().unwrap();
+            let prompt = &log.last().unwrap().0;
+            assert!(
+                prompt.contains("draft discarded")
+                    && prompt.contains("RISK: check permissions")
+                    && prompt.contains("handoff or retry"),
+                "{prompt}"
+            );
             assert_eq!(read("a"), "first\nfirst\n");
             assert!(!repo.path().join("b").exists());
             assert_eq!(
@@ -4789,14 +4801,14 @@ async fn team_pair_integrates_and_retries_conflicts() {
             std::path::Path::new(read("second.cwd").trim()) == repo.path().canonicalize().unwrap(),
             conflict
         );
-        assert_eq!(out.transcript["open_points"].as_array().unwrap().len(), 1);
+        assert_eq!(out.transcript["open_points"].as_array().unwrap().len(), 2);
     }
 }
 
 #[test]
 fn team_routes_by_similar_work_and_limits_discussion() {
-    use consilium::orchestrator::{conduct::parse_plan, prompts::conduct_evaluation, team};
-    use consilium::tokenizer::estimate_tokens;
+    use consilium::orchestrator::{conduct::parse_plan, team};
+
     let task = &parse_plan(&plan_json(&[(1, "parser validation", "check parser")]))
         .unwrap()
         .subtasks[0];
@@ -4826,23 +4838,175 @@ fn team_routes_by_similar_work_and_limits_discussion() {
     let compact = discussion.report(task, "a", &report);
     let repeat = discussion.report(task, "a", &report);
     assert!(compact.contains("UNSURE") && !repeat.contains("UNSURE"));
-    let eval = |text| {
-        estimate_tokens(&conduct_evaluation(
-            &task.prompt,
-            "+test",
-            text,
-            "ok",
-            None,
-            None,
-            None,
-            None,
-        ))
+    assert!(compact.len() < report.len());
+}
+
+#[tokio::test]
+async fn team_scopes_actual_worker_and_judge_prompts() {
+    use consilium::orchestrator::team::{Session, SESSION};
+    let repo = temp_repo();
+    std::fs::write(repo.path().join("preexisting"), "unrelated-local-content").unwrap();
+    let workers = Arc::new(Mutex::new(Vec::new()));
+    let judge = Arc::new(Mutex::new(Vec::new()));
+    let plan = plan_json_with_deps(&[
+        (1, "theme", "add theme", &[]),
+        (2, "parser", "add parser", &[]),
+        (3, "api", "consume parser", &[2]),
+    ]);
+    let ok = || ScriptedAdapter::ok_with_text(Provider::Claude, &accept_json());
+    let chief = RecordingSequenced::new(
+        Provider::Claude,
+        vec![
+            ScriptedAdapter::ok_with_text(Provider::Claude, &plan),
+            ok(),
+            ok(),
+            ok(),
+        ],
+        judge.clone(),
+    );
+    let step = |name: &str, text: &str| ScriptedAdapter {
+        pre_script: format!("echo {name}-payload > {name}.txt"),
+        ..ScriptedAdapter::ok_with_text(Provider::Codex, text)
     };
-    let notes = vec!["#1 change parser".into(), "#2 update docs".into()];
-    assert!(team::brief(1, "", &notes).contains("change parser"));
-    assert!(!team::brief(1, "", &notes).contains("update docs"));
-    let before = eval(&report);
-    let after = eval(&compact) + estimate_tokens(&team::brief(1, "", &[]));
-    println!("estimated prompt tokens {before} -> {after}");
-    assert!(after < before);
+    let worker = RecordingSequenced::new(
+        Provider::Codex,
+        vec![
+            step("theme", "theme summary"),
+            step("parser", "parser contract"),
+            step("api", "finished"),
+        ],
+        workers.clone(),
+    );
+    let deps = ConductDeps {
+        conductor: solo_role_handle(Provider::Claude, "model", Arc::new(chief)),
+        workers: vec![solo_worker(
+            "writer",
+            Provider::Codex,
+            "model",
+            Arc::new(worker),
+        )],
+        supervisor: None,
+        reviewer: None,
+        arbiter: None,
+        verify: None,
+        memory: Default::default(),
+        cross_family_review: false,
+        cross_examine: true,
+        max_replans: 0,
+        budget: None,
+    };
+    let operator = OperatorHandle::new();
+    for msg in [
+        "global operator instruction",
+        "#1 restricted detail",
+        "#3 preserve names",
+        "#3 include docs",
+    ] {
+        operator.interject(msg.into());
+    }
+    let out = OPERATOR_CONTROLS
+        .scope(
+            operator,
+            SESSION.scope(
+                Some(Session::default()),
+                run_conduct(
+                    "main objective",
+                    "common constraint",
+                    deps,
+                    &store(),
+                    repo.path().into(),
+                    TIMEOUT,
+                    &health(),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.completed, vec![1, 2, 3]);
+    let w = workers.lock().unwrap();
+    let j = judge.lock().unwrap();
+    assert!(w[0].0.contains("restricted detail"));
+    assert!(!w[0].0.contains("preserve names"));
+    for p in [&w[2].0, &j[3].0] {
+        for fact in [
+            "global operator instruction",
+            "main objective",
+            "common constraint",
+            "preserve names",
+            "include docs",
+            "parser contract",
+            "parser-payload",
+            "checks not_run",
+        ] {
+            assert!(p.contains(fact), "missing {fact} in {p}");
+        }
+        for secret in [
+            "theme-payload",
+            "theme summary",
+            "restricted detail",
+            "unrelated-local-content",
+        ] {
+            assert!(!p.contains(secret), "unexpected {secret}");
+        }
+    }
+    assert!(j[3].0.contains("api-payload"));
+    assert!(!j[2].0.contains("theme-payload"));
+}
+
+#[tokio::test]
+async fn team_conflicting_contracts_halt_before_acceptance() {
+    use consilium::orchestrator::team::SESSION;
+    let repo = temp_repo();
+    let plan = plan_json(&[(1, "format", "format price"), (2, "submit", "submit price")]);
+    let script = |provider, text: &str| ScriptedAdapter::ok_with_text(provider, text);
+    let chief = SequencedAdapter::new(
+        Provider::Claude,
+        vec![
+            script(Provider::Claude, &plan),
+            script(Provider::Claude, &accept_json()),
+            script(Provider::Claude, &accept_json()),
+        ],
+    );
+    let worker = SequencedAdapter::new(
+        Provider::Codex,
+        vec![
+            script(Provider::Codex, "RULE rounding=half_even"),
+            script(Provider::Codex, "RULE rounding=half_up"),
+        ],
+    );
+    let deps = ConductDeps {
+        conductor: solo_role_handle(Provider::Claude, "model", Arc::new(chief)),
+        workers: vec![solo_worker(
+            "writer",
+            Provider::Codex,
+            "model",
+            Arc::new(worker),
+        )],
+        supervisor: None,
+        reviewer: None,
+        arbiter: None,
+        verify: None,
+        memory: Default::default(),
+        cross_family_review: false,
+        cross_examine: true,
+        max_replans: 0,
+        budget: None,
+    };
+    let out = SESSION
+        .scope(
+            Some(Default::default()),
+            run_conduct(
+                "price",
+                "",
+                deps,
+                &store(),
+                repo.path().into(),
+                TIMEOUT,
+                &health(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.completed, vec![1]);
+    assert!(out.halted.unwrap().contains("Conflicting RULE"));
 }

@@ -234,3 +234,21 @@
 .room aside button + button {
   margin-left: 12px;
 }
+.activity-feed {
+  background: var(--surface);
+  color: var(--text);
+  padding: 12px;
+  border-radius: 12px;
+  white-space: pre-wrap;
+}
+@media (max-width: 480px) {
+  .room header {
+    flex-wrap: wrap;
+  }
+  .room header > div {
+    flex-basis: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+}

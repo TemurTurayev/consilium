@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentEvent } from '../protocol'
 import type { SessionState } from '../session/reducer'
+import { EventRow } from './EventRow'
 import './TeamBoard.css'
 
 type Update = Extract<AgentEvent, { type: 'team_update' }>
@@ -15,6 +16,10 @@ export function board(events: AgentEvent[]) {
     if (e.type === 'operator_note') chat.push({ name: 'You', role: 'Received', text: e.text, at })
     if (e.type !== 'team_update') continue
     const { id, status, owner, detail, title } = e
+    if (status === 'context') {
+      chat.push({ name: owner, role: 'Context', text: detail, at, id, kind: status })
+      continue
+    }
     if (status === 'verification') {
       checks.set(id, detail.replace('_', ' '))
       continue
@@ -71,6 +76,7 @@ interface Props {
 }
 export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
   const [note, setNote] = useState('')
+  const [full, setFull] = useState(false)
   const [open, setOpen] = useState(() => window.innerWidth > 1000)
   const [outbox, setOutbox] = useState<Line[]>([])
   const log = useRef<HTMLDivElement>(null)
@@ -99,7 +105,7 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
   useEffect(() => {
     const el = log.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [lines.length, received, running])
+  }, [lines.length, received, running, full, full ? state.events.length : 0])
   function reply(id: number) {
     setNote('#' + id + ' ' + note.replace(/^#\d+ /, ''))
     input.current?.focus()
@@ -113,7 +119,7 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
     <section className="room">
       <header>
         <div>
-          <strong>Team chat</strong>
+          <strong>{full ? 'Full activity' : 'Team chat'}</strong>
           <small>
             {running
               ? state.paused
@@ -124,6 +130,9 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
               : end}
           </small>
         </div>
+        <button aria-pressed={full} onClick={() => setFull(!full)}>
+          {full ? 'Chat' : 'Log'}
+        </button>
         <button aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? 'Hide board' : 'Board · ' + tasks.length}
         </button>
@@ -141,53 +150,62 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
       <div className="room-body">
         <div className="conversation">
           <div role="log" ref={log}>
-            {lines.map(({ name, role, text, id, at, kind }, i) => {
-              const own = ['Received', 'Brief', 'Sending'].includes(role)
-              const [symbol, color] = identity(name)
-              const risk = kind === '→ conductor' || kind === 'blocked'
-              if (kind === 'done')
+            {full ? (
+              <div className="activity-feed">
+                <p>{room.task}</p>
+                {state.events.map((event, i) => (
+                  <EventRow key={i} event={event} />
+                ))}
+              </div>
+            ) : (
+              lines.map(({ name, role, text, id, at, kind }, i) => {
+                const own = ['Received', 'Brief', 'Sending'].includes(role)
+                const [symbol, color] = identity(name)
+                const risk = kind === '→ conductor' || kind === 'blocked'
+                if (kind === 'done')
+                  return (
+                    <div className="milestone" key={i}>
+                      ✓ #{id} accepted · {clock(at)}
+                    </div>
+                  )
                 return (
-                  <div className="milestone" key={i}>
-                    ✓ #{id} accepted · {clock(at)}
+                  <div key={i} className={'chat-line ' + (own ? 'mine' : '')}>
+                    {!own && (
+                      <span className="portrait" style={{ background: color }}>
+                        {symbol}
+                      </span>
+                    )}
+                    <article className={risk ? 'risk' : ''}>
+                      <div>
+                        <b style={own ? {} : { color }}>{name}</b>{' '}
+                        <small>
+                          {role === 'Sending'
+                            ? running
+                              ? 'Waiting for checkpoint'
+                              : 'Unconfirmed'
+                            : role === 'Received'
+                              ? '✓✓ Received'
+                              : role}
+                        </small>
+                      </div>
+                      <div>{text}</div>
+                      <footer>
+                        {id !== undefined && (
+                          <button
+                            disabled={!ready}
+                            title="Reply about this task"
+                            onClick={() => reply(id)}
+                          >
+                            ↩ #{id}
+                          </button>
+                        )}
+                        <time>{clock(at)}</time>
+                      </footer>
+                    </article>
                   </div>
                 )
-              return (
-                <div key={i} className={'chat-line ' + (own ? 'mine' : '')}>
-                  {!own && (
-                    <span className="portrait" style={{ background: color }}>
-                      {symbol}
-                    </span>
-                  )}
-                  <article className={risk ? 'risk' : ''}>
-                    <div>
-                      <b style={own ? {} : { color }}>{name}</b>{' '}
-                      <small>
-                        {role === 'Sending'
-                          ? running
-                            ? 'Waiting for checkpoint'
-                            : 'Unconfirmed'
-                          : role === 'Received'
-                            ? '✓✓ Received'
-                            : role}
-                      </small>
-                    </div>
-                    <div>{text}</div>
-                    <footer>
-                      {id !== undefined && (
-                        <button
-                          disabled={!ready}
-                          title="Reply about this task"
-                          onClick={() => reply(id)}
-                        >
-                          ↩ #{id}
-                        </button>
-                      )}
-                      <time>{clock(at)}</time>
-                    </footer>
-                  </article>
-                </div>
-              )
-            })}
+              })
+            )}
           </div>
           {running ? (
             <form

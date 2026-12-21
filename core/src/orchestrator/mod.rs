@@ -16,6 +16,7 @@ pub mod routing;
 pub mod runner;
 pub mod stagnation;
 pub mod team;
+pub mod team_context;
 pub mod topology;
 pub mod transcript;
 pub mod verify;
