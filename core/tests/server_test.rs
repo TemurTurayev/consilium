@@ -55,6 +55,12 @@ fn rung(provider: Provider, model: &str, adapter: Arc<dyn consilium::adapters::A
 // task-local sink fans through the axum WebSocket. Scripted adapters → zero quota.
 #[tokio::test]
 async fn ws_streams_conduct_events_then_terminal_frame() {
+    for kind in ["team", "conduct"] {
+        check_stream(kind).await;
+    }
+}
+
+async fn check_stream(kind: &str) {
     let repo = temp_repo();
 
     // Fresh scripted ConductDeps per run (one connection ⇒ called once).
@@ -111,7 +117,7 @@ async fn ws_streams_conduct_events_then_terminal_frame() {
         .await
         .unwrap();
     let frame = serde_json::json!({
-        "kind": "conduct", "task": "t", "context": "",
+        "kind": kind, "task": "t", "context": "",
         "cwd": repo.path().to_string_lossy(),
     })
     .to_string();
@@ -140,6 +146,12 @@ async fn ws_streams_conduct_events_then_terminal_frame() {
         "expected live AgentEvent frames; got {texts:?}"
     );
     assert!(repo.path().join("out.txt").exists());
+    assert_eq!(
+        texts
+            .iter()
+            .any(|t| t.contains("team_update") && t.contains("done")),
+        kind == "team"
+    );
 }
 
 // Collect text frames from a connected socket until it closes.

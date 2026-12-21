@@ -1,3 +1,5 @@
+import type { SessionRequest } from './protocol'
+import { TeamBoard } from './components/TeamBoard'
 import { useState } from 'react'
 import { useSession } from './session/useSession'
 import { Sidebar, type View } from './components/Sidebar'
@@ -17,10 +19,17 @@ export function App() {
   const running = state.phase === 'running'
   const [view, setView] = useState<View>('run')
 
+  const [room, setRoom] = useState<{ task: string; time: number } | null>(null)
+  function launch(req: SessionRequest) {
+    setRoom(req.kind === 'team' ? { task: req.task, time: Date.now() } : null)
+    if (req.kind === 'team') setView('run')
+    start(req)
+  }
+  const inRoom = room && view === 'run'
   return (
     <div className="shell">
       <Sidebar view={view} onSelect={setView} />
-      <div className="app">
+      <div className={inRoom ? 'app room-app' : 'app'}>
         <header className="app__bar">
           <span className="app__bar-title">{VIEW_TITLE[view]}</span>
           <div className="app__meta">
@@ -30,9 +39,30 @@ export function App() {
         </header>
 
         <main className="app__main">
-          {view === 'run' && (
+          {inRoom && (
+            <TeamBoard
+              room={room}
+              state={state}
+              toggle={state.paused ? resume : pause}
+              send={interject}
+              cancel={cancel}
+              close={() => {
+                reset()
+                setRoom(null)
+              }}
+            />
+          )}
+          {!room && view === 'run' && (
             <>
-              <StartRunForm onStart={start} onDemo={startDemo} onCancel={cancel} disabled={running} />
+              <StartRunForm
+                onStart={launch}
+                onDemo={() => {
+                  setRoom(null)
+                  startDemo()
+                }}
+                onCancel={cancel}
+                disabled={running}
+              />
               <SessionHeader session={state.session} />
               <EventStream events={state.events} />
               <ResultPanel
@@ -47,8 +77,11 @@ export function App() {
           {view === 'table' && (
             <TableView
               state={state}
-              onStart={start}
-              onDemo={startDemo}
+              onStart={launch}
+              onDemo={() => {
+                setRoom(null)
+                startDemo()
+              }}
               onCancel={cancel}
               onPause={pause}
               onResume={resume}

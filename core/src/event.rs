@@ -42,6 +42,13 @@ impl std::str::FromStr for Provider {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export, export_to = "../../ui/src/protocol/")]
 pub enum AgentEvent {
+    TeamUpdate {
+        id: u32,
+        title: String,
+        owner: String,
+        status: String,
+        detail: String,
+    },
     SessionStarted {
         session_id: String,
         provider: Provider,

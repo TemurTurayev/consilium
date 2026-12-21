@@ -72,7 +72,8 @@ export function useSession(): UseSession {
             return
           }
           const result = parseFrame(e.data)
-          if (result.ok) dispatch({ type: 'frame', frame: result.frame })
+          if (result.ok)
+            dispatch({ type: 'frame', frame: Object.assign(result.frame, { received: Date.now() }) })
           else dispatch({ type: 'parse_error', raw: result.raw })
         }
         ws.onerror = () => dispatch({ type: 'socket_error', message: 'WebSocket connection error' })

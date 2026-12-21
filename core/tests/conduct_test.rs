@@ -4684,3 +4684,165 @@ async fn the_arbiter_sees_every_finding_and_its_ruling() {
     assert!(prompt.contains("the retry loop never ends"), "{prompt}");
     assert!(prompt.contains("bounded by MAX_TRIES"), "{prompt}");
 }
+
+#[tokio::test]
+async fn team_pair_integrates_and_retries_conflicts() {
+    use consilium::orchestrator::team::SESSION;
+    struct RequestTransfer(OperatorHandle, bool);
+    impl ProgressSink for RequestTransfer {
+        fn on_event(&self, event: &AgentEvent) {
+            if self.1
+                && matches!(event,AgentEvent::TeamUpdate{id:2,status,..} if status=="isolated")
+            {
+                self.0.interject("#2 /handoff".into());
+            }
+        }
+    }
+    for (conflict, handoff) in [(false, false), (true, false), (false, true)] {
+        let repo = temp_repo();
+        let ok = || ScriptedAdapter::ok_with_text(Provider::Claude, &accept_json());
+        let conductor = Arc::new(SequencedAdapter::new(
+            Provider::Claude,
+            vec![
+                ScriptedAdapter::ok_with_text(
+                    Provider::Claude,
+                    &plan_json(&[(1, "alpha", "add alpha"), (2, "beta", "add beta")]),
+                ),
+                ok(),
+                ok(),
+            ],
+        ));
+        let worker = |name: &str, file: &str| {
+            solo_worker(
+                name,
+                Provider::Codex,
+                name,
+                Arc::new(ScriptedAdapter {
+                    pre_script: format!("echo {name} >> {file}; pwd >> {name}.cwd"),
+                    ..ScriptedAdapter::ok_with_text(
+                        Provider::Codex,
+                        "done\nRISK: check permissions",
+                    )
+                }),
+            )
+        };
+        let deps = ConductDeps {
+            conductor: solo_role_handle(Provider::Claude, "model", conductor),
+            workers: vec![
+                worker("first", "a"),
+                worker("second", if conflict { "a" } else { "b" }),
+            ],
+            supervisor: None,
+            reviewer: None,
+            arbiter: None,
+            verify: None,
+            memory: Default::default(),
+            cross_family_review: false,
+            cross_examine: true,
+            max_replans: 0,
+            budget: None,
+        };
+        let operator = OperatorHandle::new();
+        let sink = Arc::new(RequestTransfer(operator.clone(), handoff));
+        let out = OPERATOR_CONTROLS
+            .scope(
+                operator,
+                PROGRESS_SINK.scope(
+                    sink,
+                    SESSION.scope(
+                        Some(Default::default()),
+                        run_conduct(
+                            "pair",
+                            "",
+                            deps,
+                            &store(),
+                            repo.path().into(),
+                            TIMEOUT,
+                            &health(),
+                        ),
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.completed, vec![1, 2]);
+        let read = |file: &str| std::fs::read_to_string(repo.path().join(file)).unwrap();
+        if handoff {
+            assert_eq!(read("a"), "first\nfirst\n");
+            assert!(!repo.path().join("b").exists());
+            assert_eq!(
+                out.transcript["subtasks"][1]["attempts"][0]["worker"],
+                "codex/first"
+            );
+            continue;
+        }
+        assert_eq!(
+            read("a"),
+            if conflict {
+                "first\nsecond\n"
+            } else {
+                "first\n"
+            }
+        );
+        assert_ne!(read("first.cwd"), read("second.cwd"));
+        assert_eq!(
+            std::path::Path::new(read("second.cwd").trim()) == repo.path().canonicalize().unwrap(),
+            conflict
+        );
+        assert_eq!(out.transcript["open_points"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn team_routes_by_similar_work_and_limits_discussion() {
+    use consilium::orchestrator::{conduct::parse_plan, prompts::conduct_evaluation, team};
+    use consilium::tokenizer::estimate_tokens;
+    let task = &parse_plan(&plan_json(&[(1, "parser validation", "check parser")]))
+        .unwrap()
+        .subtasks[0];
+    let worker = |model: &str| {
+        solo_worker(
+            model,
+            Provider::Codex,
+            model,
+            Arc::new(ScriptedAdapter::ok_with_text(Provider::Codex, "ok")),
+        )
+    };
+    let workers = [worker("a"), worker("b")];
+    let run = serde_json::json!({"kind":"conduct","subtasks":[{"title":"parser tests","status":"completed","attempts":[{"worker":"codex/b"}]}]});
+    let pick = |runs: &[_], avoid| {
+        team::choose(task, &workers, runs, &store(), &health(), avoid)
+            .unwrap()
+            .0
+    };
+    assert_eq!(pick(&[], None), 0);
+    assert_eq!(pick(std::slice::from_ref(&run), None), 1);
+    assert_eq!(pick(&[run], Some(1)), 0);
+    let mut discussion = team::Discussion::default();
+    let report = format!(
+        "Added parser checks\nUNSURE: unicode support\n{}",
+        "Repeated implementation details. ".repeat(120)
+    );
+    let compact = discussion.report(task, "a", &report);
+    let repeat = discussion.report(task, "a", &report);
+    assert!(compact.contains("UNSURE") && !repeat.contains("UNSURE"));
+    let eval = |text| {
+        estimate_tokens(&conduct_evaluation(
+            &task.prompt,
+            "+test",
+            text,
+            "ok",
+            None,
+            None,
+            None,
+            None,
+        ))
+    };
+    let notes = vec!["#1 change parser".into(), "#2 update docs".into()];
+    assert!(team::brief(1, "", &notes).contains("change parser"));
+    assert!(!team::brief(1, "", &notes).contains("update docs"));
+    let before = eval(&report);
+    let after = eval(&compact) + estimate_tokens(&team::brief(1, "", &[]));
+    println!("estimated prompt tokens {before} -> {after}");
+    assert!(after < before);
+}

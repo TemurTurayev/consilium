@@ -18,6 +18,7 @@ function tauriDialog(): TauriDialog['dialog'] | null {
 }
 
 export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
+  const [team, setTeam] = useState(false)
   const [task, setTask] = useState('')
   const [context, setContext] = useState('')
   const [cwd, setCwd] = useState('')
@@ -29,7 +30,7 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
     e.preventDefault()
     if (!canStart) return
     onStart({
-      kind: 'conduct',
+      kind: team ? 'team' : 'conduct',
       task: task.trim(),
       context: context.trim(),
       cwd: cwd.trim() || null,
@@ -48,7 +49,8 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
         <p className="form__eyebrow">Multi-agent build</p>
         <h1 className="form__title">Give the team one clear outcome.</h1>
         <p className="form__lede">
-          Consilium plans the work, delegates it to coding agents, runs your checks, and asks another agent to review.
+          Consilium plans the work, delegates it to coding agents, runs your checks, and asks another
+          agent to review.
         </p>
         <div className="agent-route" aria-label="Plan, build, verify, review">
           <span className="agent-route__step agent-route__step--plan">Plan</span>
@@ -60,6 +62,15 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
           <span className="agent-route__step agent-route__step--review">Review</span>
         </div>
       </div>
+      <label>
+        <input
+          type="checkbox"
+          checked={team}
+          disabled={disabled}
+          onChange={(e) => setTeam(e.target.checked)}
+        />{' '}
+        Team experiment · parallel edits, shared board and local run history
+      </label>
       <label className="field">
         <span className="field__label">What should the team finish?</span>
         <textarea
@@ -74,10 +85,18 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
       {!disabled && task.length === 0 && (
         <div className="form__examples" aria-label="Example tasks">
           <span>Try an example:</span>
-          <button type="button" onClick={() => setTask('Explain the riskiest part of this codebase and propose a safer design')}>
+          <button
+            type="button"
+            onClick={() =>
+              setTask('Explain the riskiest part of this codebase and propose a safer design')
+            }
+          >
             assess a codebase
           </button>
-          <button type="button" onClick={() => setTask('Fix the failing tests without changing public behavior')}>
+          <button
+            type="button"
+            onClick={() => setTask('Fix the failing tests without changing public behavior')}
+          >
             fix failing tests
           </button>
         </div>
@@ -110,7 +129,12 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
                 disabled={disabled}
               />
               {dialog && (
-                <button className="btn btn--ghost" type="button" onClick={() => void handleBrowse()} disabled={disabled}>
+                <button
+                  className="btn btn--ghost"
+                  type="button"
+                  onClick={() => void handleBrowse()}
+                  disabled={disabled}
+                >
                   Choose…
                 </button>
               )}

@@ -97,6 +97,13 @@ pub enum SessionRequest {
         #[serde(default)]
         cwd: Option<String>,
     },
+    Team {
+        task: String,
+        #[serde(default)]
+        context: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     /// Abort the active run (server replies with a terminal `run_cancelled`).
     Cancel,
     /// Operator (chief physician) control: park the active run at its next

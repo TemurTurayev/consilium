@@ -41,6 +41,7 @@ type DepsFn = dyn Fn() -> ConductDeps + Send + Sync;
 
 #[derive(Clone)]
 pub struct ServerState {
+    history_base: Option<PathBuf>,
     deps_fn: Arc<DepsFn>,
     quota: Arc<QuotaStore>,
     timeout: Duration,
@@ -61,6 +62,7 @@ impl ServerState {
         let summary = ConfigSummary::from_config(&config, None);
         let config = Arc::new(config);
         Self {
+            history_base: crate::orchestrator::transcript::TranscriptStore::default_base().ok(),
             deps_fn: Arc::new(move || build_conduct_deps(&config)),
             quota: Arc::new(quota),
             timeout,
@@ -75,6 +77,7 @@ impl ServerState {
     /// [`ServerState::with_launch_root`] when the test uses a temp dir as cwd.
     pub fn from_parts(deps_fn: Arc<DepsFn>, quota: QuotaStore, timeout: Duration) -> Self {
         Self {
+            history_base: None,
             deps_fn,
             quota: Arc::new(quota),
             timeout,
@@ -306,6 +309,7 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
         let _ = term_tx.send(serde_json::to_string(frame).unwrap_or_default());
     };
 
+    let team = matches!(req, SessionRequest::Team { .. });
     match req {
         SessionRequest::Cancel => {
             drop(tx);
@@ -331,7 +335,8 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                 error: "nothing to interject into: the first frame must describe a run".into(),
             });
         }
-        SessionRequest::Conduct { task, context, cwd } => {
+        SessionRequest::Team { task, context, cwd }
+        | SessionRequest::Conduct { task, context, cwd } => {
             let root = state.launch_root.as_ref();
             let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| root.to_path_buf());
             if !cwd_within_root(&cwd, root) {
@@ -374,7 +379,34 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                 operator_for_run,
                 PROGRESS_SINK.scope(sink, async move {
                     let health = ModelHealth::new();
-                    run_conduct(&task, &context, deps, quota.as_ref(), cwd, timeout, &health).await
+                    let base = state.history_base.clone();
+                    let result = crate::orchestrator::team::SESSION
+                        .scope(
+                            team.then(|| crate::orchestrator::team::Session {
+                                history_base: base.clone(),
+                            }),
+                            run_conduct(
+                                &task,
+                                &context,
+                                deps,
+                                quota.as_ref(),
+                                cwd,
+                                timeout,
+                                &health,
+                            ),
+                        )
+                        .await;
+                    if team {
+                        use crate::orchestrator::transcript::TranscriptStore;
+                        if let (Ok(out), Some(base)) = (&result, base) {
+                            if let Err(e) =
+                                TranscriptStore::new(base).save("conduct", &out.transcript)
+                            {
+                                tracing::warn!("team history: {e}");
+                            }
+                        }
+                    }
+                    result
                 }),
             ));
 
@@ -395,7 +427,7 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                                 // A duplicate `conduct` frame or an unparseable
                                 // frame on an already-active run: ignored
                                 // (forward compat).
-                                Ok(SessionRequest::Conduct { .. }) | Err(_) => {}
+                                Ok(SessionRequest::Team { .. } | SessionRequest::Conduct { .. }) | Err(_) => {}
                             }
                         }
                         // Unknown/non-text frames are ignored (forward compat).

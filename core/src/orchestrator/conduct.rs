@@ -241,7 +241,20 @@ pub async fn run_conduct(
     timeout: Duration,
     health: &ModelHealth,
 ) -> anyhow::Result<ConductOutcome> {
-    use super::prompts;
+    use super::{prompts, team};
+    let session = team::SESSION.try_with(Clone::clone).unwrap_or_default();
+    let enabled = session.is_some();
+    let history = session
+        .and_then(|s| s.history_base)
+        .map(|base| crate::standings::load(&base, Some(Duration::from_secs(90 * 86400))))
+        .unwrap_or_default();
+    let mut discussion = team::Discussion::default();
+    let pool = team::Pool {
+        path: &cwd,
+        quota,
+        health,
+        timeout,
+    };
 
     // ── extract owned handles ─────────────────────────────────────────────────
     let conductor_ladder = deps.conductor.ladder;
@@ -250,7 +263,7 @@ pub async fn run_conduct(
     let arbiter = deps.arbiter;
     let workers = deps.workers;
     let verify_cfg = deps.verify;
-    let mem_on = deps.memory.enabled;
+    let mem_on = enabled || deps.memory.enabled;
     let ledger_cap = deps.memory.ledger_char_cap;
     let hist_cap = deps.memory.attempt_history_char_cap;
     let cross_family = deps.cross_family_review;
@@ -361,7 +374,20 @@ pub async fn run_conduct(
                 break;
             }
         };
+        if enabled {
+            for wave in &waves {
+                for &i in wave {
+                    team::post(
+                        &plan.subtasks[i],
+                        &decompose_fo.model_used,
+                        "queued",
+                        &format!("Needs {:?}", plan.subtasks[i].depends_on),
+                    );
+                }
+            }
+        }
         'plan: for wave in &waves {
+            let mut pending = std::collections::HashMap::new();
             'next_subtask: for &subtask_idx in wave {
                 // ── operator boundary (pause/resume/interject) ──────────────
                 // The TOP of the per-subtask dispatch loop, before this
@@ -402,6 +428,9 @@ pub async fn run_conduct(
                     .collect();
                 if !unmet.is_empty() {
                     skipped.push(subtask.id);
+                    if enabled {
+                        team::post(subtask, "", "blocked", &format!("Missing {unmet:?}"));
+                    }
                     subtask_entries.push(build_subtask_entry(
                         subtask.id,
                         &subtask.title,
@@ -448,17 +477,125 @@ pub async fn run_conduct(
                 // P1.5 stagnation: fingerprints of prior attempts this subtask, to detect
                 // a worker that's spinning (reproducing an earlier diff + verify result).
                 let mut fingerprints: Vec<u64> = Vec::new();
+                let mut previous = None;
+                if enabled
+                    && wave.len() > 1
+                    && wave[0] == subtask_idx
+                    && workers.len() > 1
+                    && pool.ready()
+                {
+                    let other = &plan.subtasks[wave[1]];
+                    if other.depends_on.iter().all(|d| completed.contains(d)) {
+                        let (a, why) =
+                            team::choose(subtask, &workers, &history, quota, health, None)?;
+                        let (b, why2) =
+                            team::choose(other, &workers, &history, quota, health, Some(a))?;
+                        if a != b {
+                            team::post(subtask, &workers[a].label, "isolated", &why);
+                            team::post(other, &workers[b].label, "isolated", &why2);
+                            let (left, right) = tokio::join!(
+                                pool.draft(
+                                    &workers[a],
+                                    team::brief(subtask.id, &current_prompt, &operator_notes)
+                                ),
+                                pool.draft(
+                                    &workers[b],
+                                    team::brief(
+                                        other.id,
+                                        &prompts::conduct_initial(
+                                            &other.prompt,
+                                            blackboard.as_deref()
+                                        ),
+                                        &operator_notes
+                                    )
+                                )
+                            );
+                            pending.insert(subtask_idx, (a, left, operator_notes.len()));
+                            pending.insert(wave[1], (b, right, operator_notes.len()));
+                            for note in operator::checkpoint().await {
+                                progress::emit(&AgentEvent::OperatorNote { text: note.clone() });
+                                operator_notes.push(note);
+                            }
+                        }
+                    }
+                }
                 for attempt_num in 0..=(MAX_REWORKS as usize) {
+                    if enabled && attempt_num > 0 {
+                        for note in operator::checkpoint().await {
+                            progress::emit(&AgentEvent::OperatorNote { text: note.clone() });
+                            operator_notes.push(note);
+                        }
+                    }
+                    if enabled && budget.is_some_and(|b| run_start.elapsed() >= b) {
+                        failed = Some("budget exceeded before team dispatch".into());
+                        team::post(subtask, "", "blocked", "Time budget exceeded");
+                        break 'plan;
+                    }
                     // ── 2a: route ────────────────────────────────────────────────────
-                    let worker_idx = pick_worker_by_provider(&worker_providers, quota)?;
+                    let mut draft = pending.remove(&subtask_idx);
+                    if let Some((idx, _, count)) = &draft {
+                        if team::transfer_requested(subtask.id, &operator_notes[*count..]) {
+                            previous = Some(*idx);
+                            draft = None;
+                        }
+                    }
+                    let worker_idx = if let Some((i, _, _)) = &draft {
+                        *i
+                    } else if enabled {
+                        let (i, why) =
+                            team::choose(subtask, &workers, &history, quota, health, previous)?;
+                        team::post(
+                            subtask,
+                            &workers[i].label,
+                            if previous.is_some_and(|p| p != i) {
+                                "handoff"
+                            } else {
+                                "working"
+                            },
+                            &why,
+                        );
+                        i
+                    } else {
+                        pick_worker_by_provider(&worker_providers, quota)?
+                    };
+                    previous = Some(worker_idx);
                     let worker = &workers[worker_idx];
 
                     // ── 2b: worker session via failover ─────────────────────────────
                     // run_with_failover returns Err only when ALL rungs fail — treat
                     // that as a worker-failed-attempt (feedback = the error message).
                     let worker_label = worker.label.clone();
-                    let worker_result = {
-                        let prompt = current_prompt.clone();
+                    let prepared = draft.and_then(|(_, result, count)| {
+                        let integrated = result.and_then(|d| {
+                            anyhow::ensure!(
+                                !operator_notes[count..]
+                                    .iter()
+                                    .any(|note| team::relevant(subtask.id, note)),
+                                "operator changed instructions"
+                            );
+                            d.apply(&cwd)
+                        });
+                        match integrated {
+                            Ok(r) => Some(r),
+                            Err(e) => {
+                                team::post(
+                                    subtask,
+                                    &worker_label,
+                                    "sequential retry",
+                                    &e.to_string(),
+                                );
+                                None
+                            }
+                        }
+                    });
+                    let worker_result = if let Some(r) = prepared {
+                        Ok(r)
+                    } else {
+                        let prompt = if enabled {
+                            team::brief(subtask.id, &current_prompt, &operator_notes)
+                        } else {
+                            current_prompt.clone()
+                        };
                         let cwd2 = cwd.clone();
                         run_with_failover(
                             &worker.ladder,
@@ -477,6 +614,10 @@ pub async fn run_conduct(
                         .await
                     };
 
+                    let actual = worker_result
+                        .as_ref()
+                        .map(|r| r.model_used.clone())
+                        .unwrap_or_else(|_| worker_label.clone());
                     let (worker_text, worker_failed_msg, worker_rung) = match worker_result {
                         Ok(fo) => {
                             all_fallbacks.extend(fo.fallbacks);
@@ -484,11 +625,19 @@ pub async fn run_conduct(
                         }
                         Err(e) => (String::new(), Some(e.to_string()), None),
                     };
+                    let worker_text = if enabled && worker_rung.is_some() {
+                        discussion.report(subtask, &actual, &worker_text)
+                    } else {
+                        worker_text
+                    };
                     if worker_rung.is_some() {
                         subtask_authors.push(author_family(worker, worker_rung));
                     }
 
                     if let Some(err_msg) = worker_failed_msg {
+                        if enabled {
+                            team::post(subtask, &worker_label, "blocked", &err_msg);
+                        }
                         // All worker rungs failed — counts as a rework attempt.
                         // No verify ran because the worker itself failed.
                         attempts.push(serde_json::json!({
@@ -696,12 +845,18 @@ pub async fn run_conduct(
                         };
                     }
 
+                    if enabled && evaluation.decision != EvalDecision::Accept {
+                        team::post(subtask, &actual, "blocked", &evaluation.feedback);
+                    }
                     let verify_status = match (verify_outcome.ran, verify_outcome.passed) {
                         (false, _) => "not_run",
                         (true, true) => "passed",
                         (true, false) => "failed",
                     };
 
+                    if enabled {
+                        team::post(subtask, &actual, "verification", verify_status);
+                    }
                     let decision_str = match evaluation.decision {
                         EvalDecision::Accept => "accept",
                         EvalDecision::Rework => "rework",
@@ -711,7 +866,7 @@ pub async fn run_conduct(
                     // `worker` recorded per-attempt (see the worker-failure push above).
                     attempts.push(serde_json::json!({
                         "attempt": attempt_num,
-                        "worker": worker.label,
+                        "worker": if enabled{&actual}else{&worker.label},
                         "decision": decision_str,
                         "feedback": evaluation.feedback,
                         "changes_chars": changes.len(),
@@ -756,6 +911,9 @@ pub async fn run_conduct(
                             match decision {
                                 GateDecision::Accept => {
                                     completed.push(subtask.id);
+                                    if enabled {
+                                        team::post(subtask, &actual, "done", "Accepted");
+                                    }
                                     subtask_entries.push(build_subtask_entry(
                                         subtask.id,
                                         &subtask.title,
@@ -767,6 +925,9 @@ pub async fn run_conduct(
                                 }
                                 GateDecision::Ship { arbiter_entry } => {
                                     completed.push(subtask.id);
+                                    if enabled {
+                                        team::post(subtask, &actual, "done", "Accepted");
+                                    }
                                     let mut entry = build_subtask_entry(
                                         subtask.id,
                                         &subtask.title,
@@ -952,7 +1113,7 @@ pub async fn run_conduct(
         })
         .collect();
 
-    let transcript = serde_json::json!({
+    let mut transcript = serde_json::json!({
         "kind": "conduct",
         "task": task,
         "plan": plan_summary,
@@ -970,6 +1131,9 @@ pub async fn run_conduct(
         },
     });
 
+    if enabled {
+        transcript["open_points"] = serde_json::json!(discussion.open);
+    }
     Ok(ConductOutcome {
         completed,
         halted,

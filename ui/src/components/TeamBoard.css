@@ -1,0 +1,236 @@
+.shell:has(.room-app) {
+  height: 100dvh;
+  overflow: hidden;
+}
+.app.room-app {
+  max-width: 1450px;
+  padding-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.room-app .app__main,
+.room,
+.conversation {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.room {
+  background: #fff;
+  color: #1c3143;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid #dfe7ed;
+  overflow-wrap: anywhere;
+  box-shadow: 0 6px 26px #16213908;
+}
+.room header,
+.room form {
+  display: flex;
+  align-items: center;
+  padding: 14px 20px;
+  gap: 10px;
+}
+.room header > div {
+  flex: 1;
+  min-width: 0;
+}
+.room header strong {
+  font-size: 17px;
+}
+.room header small,
+.room aside strong,
+.room aside small {
+  display: block;
+}
+.room small,
+.room time,
+.room details {
+  font-size: 12px;
+  color: #586b7d;
+}
+.room button,
+.room input {
+  color: #245e85;
+  background: #edf5fc;
+  border: none;
+  border-radius: 10px;
+  font: inherit;
+  font-weight: 550;
+  padding: 9px 14px;
+  cursor: pointer;
+}
+.room button:enabled:hover {
+  background: #d6e8fa;
+}
+.room button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.room-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  position: relative;
+  border-top: 1px solid #e4ebf0;
+}
+.room [role='log'] {
+  overflow: auto;
+  flex: 1;
+  padding: 20px clamp(12px, 3vw, 54px);
+  background:
+    radial-gradient(#bed3d85c 0.85px, transparent 1px) 0 0/16px 16px,
+    #e6f0f3;
+}
+.chat-line {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  margin-bottom: 12px;
+}
+.chat-line.mine {
+  justify-content: flex-end;
+}
+.portrait {
+  flex: 0 0 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: white;
+  font-size: 21px;
+}
+.chat-line article {
+  background: #fff;
+  box-shadow: 0 1px 3px #1836511c;
+  max-width: min(83%, 570px);
+  border-radius: 16px 16px 16px 3px;
+  padding: 9px 14px 5px;
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+.chat-line b {
+  font-size: 13px;
+  margin-right: 6px;
+}
+.chat-line.mine article {
+  background: #d2f6e5;
+  border-radius: 16px 16px 3px 16px;
+}
+.chat-line article.risk {
+  background: #fff4db;
+  border-left: 3px solid #db953a;
+}
+.room footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+}
+.room footer button,
+.room aside button {
+  padding: 1px 0;
+  background: none;
+  color: #256a99;
+  font-size: 12px;
+}
+.milestone {
+  width: fit-content;
+  background: #d1e6e5;
+  color: #22645d;
+  border-radius: 20px;
+  font-size: 12px;
+  padding: 4px 12px;
+  margin: 12px auto;
+}
+.room input {
+  flex: 1;
+  min-width: 0;
+  font-weight: 400;
+  background: #f1f5f8;
+  cursor: text;
+  color: #21374e;
+}
+.room form button:not(:disabled),
+.room .return {
+  background: #1767a4;
+  color: white;
+}
+.room aside {
+  flex: 0 0 282px;
+  overflow: auto;
+  padding: 20px;
+  background: #fff;
+}
+.room progress {
+  display: block;
+  width: 100%;
+  height: 10px;
+  accent-color: #078676;
+  margin: 10px 0;
+}
+.room aside section {
+  border: 1px solid #dde7ed;
+  padding: 14px;
+  margin-top: 16px;
+  border-radius: 12px;
+  line-height: 1.8;
+}
+.room aside section > small:first-child {
+  color: #13685e;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.room summary {
+  cursor: pointer;
+  color: #245e85;
+}
+@media (max-width: 1000px) {
+  .room aside {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(310px, 95%);
+    box-shadow: -8px 0 20px #0001;
+  }
+}
+@media (max-width: 760px) {
+  .shell:has(.room-app) .sidebar {
+    gap: 0;
+    padding: 4px;
+  }
+  .shell:has(.room-app) .brand,
+  .room-app .app__bar {
+    display: none;
+  }
+  .app.room-app {
+    padding: 0;
+  }
+  .room-app .app__main {
+    padding: 0;
+  }
+  .room {
+    border-radius: 0;
+  }
+  .room header,
+  .room form {
+    padding: 10px;
+    gap: 5px;
+  }
+  .room button {
+    padding: 8px;
+    font-size: 13px;
+  }
+  .room header strong {
+    font-size: 15px;
+  }
+  .chat-line article {
+    max-width: 86%;
+  }
+}
+.room aside button + button {
+  margin-left: 12px;
+}

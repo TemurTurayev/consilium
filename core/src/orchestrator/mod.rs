@@ -15,6 +15,7 @@ pub mod roles;
 pub mod routing;
 pub mod runner;
 pub mod stagnation;
+pub mod team;
 pub mod topology;
 pub mod transcript;
 pub mod verify;

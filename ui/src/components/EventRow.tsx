@@ -75,6 +75,8 @@ export function EventRow({ event }: { event: AgentEvent }) {
           <span className="row__err">{event.error}</span>
         </Row>
       )
+    case 'team_update':
+      return <Row kind="system" badge={'#'+event.id}>{event.owner} · {event.status} {event.detail}</Row>
     case 'paused':
       return (
         <Row kind="system" badge="PAUSED">
