@@ -97,6 +97,13 @@ pub enum SessionRequest {
         #[serde(default)]
         cwd: Option<String>,
     },
+    TeamLearn {
+        task: String,
+        #[serde(default)]
+        context: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     Team {
         task: String,
         #[serde(default)]

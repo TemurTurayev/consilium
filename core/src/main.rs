@@ -13,6 +13,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List local Team skill decisions, or roll back an active version.
+    Skills {
+        #[arg(long)]
+        rollback: Option<i64>,
+    },
     /// Check that agent CLIs are installed and authenticated
     Doctor {
         /// Also probe each configured model's availability (spends a tiny amount
@@ -257,6 +262,17 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     match command {
+        Command::Skills { rollback } => {
+            use consilium::orchestrator::{skills, transcript::TranscriptStore};
+            let base = TranscriptStore::default_base()?;
+            if let Some(version) = rollback {
+                skills::rollback(&base, version)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&skills::history(&base)?)?
+            );
+        }
         Command::Doctor { models } => {
             let mut all_ok = true;
             // check_with_path uses std::process::Command (blocking); acceptable for a

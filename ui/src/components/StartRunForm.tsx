@@ -18,6 +18,7 @@ function tauriDialog(): TauriDialog['dialog'] | null {
 }
 
 export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
+  const [learn, setLearn] = useState(false)
   const [team, setTeam] = useState(false)
   const [task, setTask] = useState('')
   const [context, setContext] = useState('')
@@ -30,7 +31,7 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
     e.preventDefault()
     if (!canStart) return
     onStart({
-      kind: team ? 'team' : 'conduct',
+      kind: team ? (learn ? 'team_learn' : 'team') : 'conduct',
       task: task.trim(),
       context: context.trim(),
       cwd: cwd.trim() || null,
@@ -71,6 +72,12 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
         />{' '}
         Team experiment · parallel edits, shared board and local run history
       </label>
+      {team && (
+        <label>
+          <input type="checkbox" checked={learn} disabled={disabled} onChange={(e) => setLearn(e.target.checked)} />{' '}
+          Learn skills · up to 4 extra calls after checks pass. Supports rounding mills to cents and Python pipe-field reviews.
+        </label>
+      )}
       <label className="field">
         <span className="field__label">What should the team finish?</span>
         <textarea

@@ -21,8 +21,8 @@ export function App() {
 
   const [room, setRoom] = useState<{ task: string; time: number } | null>(null)
   function launch(req: SessionRequest) {
-    setRoom(req.kind === 'team' ? { task: req.task, time: Date.now() } : null)
-    if (req.kind === 'team') setView('run')
+    setRoom(req.kind === 'team' || req.kind === 'team_learn' ? { task: req.task, time: Date.now() } : null)
+    if (req.kind === 'team' || req.kind === 'team_learn') setView('run')
     start(req)
   }
   const inRoom = room && view === 'run'

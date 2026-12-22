@@ -326,6 +326,26 @@ pub async fn run_with_failover(
     health: &ModelHealth,
     timeout: Duration,
 ) -> anyhow::Result<FailoverResult> {
+    run_for_candidate(
+        ladder,
+        label,
+        |c| build_req(Some(c.model.clone())),
+        quota,
+        health,
+        timeout,
+    )
+    .await
+}
+
+/// Build the prompt for the rung actually invoked, including after failover.
+pub(crate) async fn run_for_candidate(
+    ladder: &[Rung],
+    label: &str,
+    build_req: impl Fn(&ModelCandidate) -> RunRequest,
+    quota: &QuotaStore,
+    health: &ModelHealth,
+    timeout: Duration,
+) -> anyhow::Result<FailoverResult> {
     if ladder.is_empty() {
         anyhow::bail!("{label}: no model rungs configured");
     }
@@ -338,7 +358,8 @@ pub async fn run_with_failover(
             Some(skipped) => skipped,
             None => {
                 let (result, kind) =
-                    attempt_with_retries(rung, &build_req, quota, health, timeout).await;
+                    attempt_with_retries(rung, &|_| build_req(candidate), quota, health, timeout)
+                        .await;
                 let Some(kind) = kind else {
                     return Ok(FailoverResult {
                         model_used: key(candidate),

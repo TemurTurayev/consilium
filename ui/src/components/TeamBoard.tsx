@@ -21,8 +21,8 @@ export function board(events: AgentEvent[]) {
       criteria.set(id, [...(criteria.get(id) ?? []), detail])
       continue
     }
-    if (status === 'context') {
-      chat.push({ name: owner, role: 'Context', text: detail, at, id, kind: status })
+    if (status === 'context' || status === 'skill') {
+      chat.push({ name: owner, role: status === 'skill' ? 'Skill' : 'Context', text: detail, at, id, kind: status })
       continue
     }
     if (status === 'verification') {

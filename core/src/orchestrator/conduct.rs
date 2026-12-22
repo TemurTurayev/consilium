@@ -241,9 +241,22 @@ pub async fn run_conduct(
     timeout: Duration,
     health: &ModelHealth,
 ) -> anyhow::Result<ConductOutcome> {
-    use super::{prompts, team};
+    use super::{
+        prompts,
+        skills::{Domain, Library},
+        team,
+    };
     let session = team::SESSION.try_with(Clone::clone).unwrap_or_default();
     let enabled = session.is_some();
+    let learn = enabled && super::skills::LEARN.try_with(|v| *v).unwrap_or_default();
+    let loaded = Library::load(
+        session.as_ref().and_then(|s| s.history_base.as_deref()),
+        &deps.workers,
+        deps.reviewer.as_ref().map_or(&[], |r| r.ladder.as_slice()),
+        learn,
+    );
+    let unavailable = loaded.is_err();
+    let mut skills = loaded.unwrap_or_default();
     let history = session
         .and_then(|s| s.history_base)
         .map(|base| crate::standings::load(&base, Some(Duration::from_secs(90 * 86400))))
@@ -325,6 +338,14 @@ pub async fn run_conduct(
         .filter(|p| !p.subtasks.is_empty())
         .ok_or_else(|| anyhow::anyhow!("conductor produced no plan"))?;
 
+    if unavailable {
+        team::post(
+            &plan.subtasks[0],
+            "Consilium",
+            "skill",
+            "Local skill library unavailable. Continuing without methods.",
+        );
+    }
     // Build transcript scaffold.
     let plan_summary: Vec<serde_json::Value> = plan
         .subtasks
@@ -539,8 +560,12 @@ pub async fn run_conduct(
                                 }
                             }
                             let (left, right) = tokio::join!(
-                                pool.draft(&workers[a], first),
-                                pool.draft(&workers[b], second)
+                                pool.draft_with_method(
+                                    &workers[a],
+                                    first,
+                                    Some((subtask, &skills))
+                                ),
+                                pool.draft_with_method(&workers[b], second, Some((other, &skills)))
                             );
                             pending.insert(subtask_idx, (a, left, operator_notes.len()));
                             pending.insert(wave[1], (b, right, operator_notes.len()));
@@ -672,12 +697,17 @@ pub async fn run_conduct(
                             break 'plan;
                         }
                         let cwd2 = cwd.clone();
-                        run_with_failover(
+                        super::resilience::run_for_candidate(
                             &worker.ladder,
                             &worker_label,
-                            move |model| RunRequest {
-                                prompt: prompt.clone(),
-                                model,
+                            |c| RunRequest {
+                                prompt: skills.decorate(
+                                    subtask,
+                                    Domain::worker(subtask),
+                                    c,
+                                    prompt.clone(),
+                                ),
+                                model: Some(c.model.clone()),
                                 cwd: cwd2.clone(),
                                 advisory: false,
                                 write: true,
@@ -700,7 +730,17 @@ pub async fn run_conduct(
                         }
                         Err(e) => (String::new(), Some(e.to_string()), None),
                     };
+                    let proposal_report = if learn {
+                        worker_text.clone()
+                    } else {
+                        String::new()
+                    };
                     let worker_text = if enabled && worker_rung.is_some() {
+                        let worker_text = worker_text
+                            .lines()
+                            .filter(|s| !s.trim().starts_with("SKILL:"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         knowledge.report(subtask.id, &actual, &worker_text);
                         discussion.report(subtask, &actual, &worker_text)
                     } else {
@@ -1036,6 +1076,12 @@ pub async fn run_conduct(
                         "verify": verify_status,
                     }));
 
+                    let checked = learn
+                        && verify_outcome.ran
+                        && verify_outcome.passed
+                        && verify::resolve_commands(&cwd, verify_cfg.as_ref())
+                            .iter()
+                            .any(|(label, _)| label == "build" || label == "test");
                     match evaluation.decision {
                         EvalDecision::Accept => {
                             // ── 2f: review gate (if configured, advisory) ───────────
@@ -1052,6 +1098,9 @@ pub async fn run_conduct(
                                     run_review_gate(
                                         &changes,
                                         &review_task,
+                                        &mut skills,
+                                        subtask,
+                                        checked,
                                         rev,
                                         arbiter.as_ref(),
                                         ReviewPolicy {
@@ -1083,6 +1132,15 @@ pub async fn run_conduct(
                                     GateDecision::Accept | GateDecision::Ship { .. }
                                 )
                             {
+                                if let Some(index) = worker_rung {
+                                    skills.consider(
+                                        subtask,
+                                        Domain::worker(subtask),
+                                        &worker.ladder[index],
+                                        &proposal_report,
+                                        checked,
+                                    );
+                                }
                                 knowledge.accept(
                                     subtask,
                                     &evaluation.feedback,
@@ -1334,6 +1392,40 @@ pub async fn run_conduct(
     });
 
     if enabled {
+        let remaining = budget
+            .map(|b| b.saturating_sub(run_start.elapsed()))
+            .unwrap_or(timeout.saturating_mul(4));
+        match skills
+            .finish(
+                failed.is_none() && halted.is_none(),
+                quota,
+                timeout,
+                remaining,
+            )
+            .await
+        {
+            Ok(Some(result)) => transcript["skill_decision"] = result,
+            Ok(None) => {
+                if learn && !unavailable {
+                    team::post(
+                        &plan.subtasks[0],
+                        "Consilium",
+                        "skill",
+                        "No eligible proposal to compare. No extra calls.",
+                    );
+                }
+            }
+            Err(e) => {
+                team::post(
+                    &plan.subtasks[0],
+                    "Consilium",
+                    "skill",
+                    "Could not save skill decision.",
+                );
+                tracing::warn!("Skill decision not saved: {e}");
+                transcript["skill_error"] = serde_json::json!("storage unavailable");
+            }
+        }
         transcript["acceptance"] = serde_json::json!(knowledge.criteria);
         transcript["open_points"] = serde_json::json!(discussion.open);
     }
@@ -1487,6 +1579,9 @@ fn patch_review_details(
 async fn run_review_gate(
     changes: &str,
     subtask: &Subtask,
+    skills: &mut super::skills::Library,
+    original: &Subtask,
+    checked: bool,
     reviewer: &RoleHandle,
     arbiter: Option<&RoleHandle>,
     policy: ReviewPolicy<'_>,
@@ -1520,7 +1615,8 @@ async fn run_review_gate(
         (reviewer.ladder.clone(), None)
     };
 
-    let (review_result, rev_fallbacks) = match super::review::run_review_ladder(
+    let domain = super::skills::Domain::reviewer(original, changes);
+    let (review_result, rev_fallbacks) = match super::review::review_with_method(
         changes,
         Some(&subtask.prompt),
         &review_ladder,
@@ -1528,6 +1624,7 @@ async fn run_review_gate(
         quota,
         cwd.to_path_buf(),
         timeout,
+        |c, prompt| skills.decorate(original, domain, c, prompt),
     )
     .await
     {
@@ -1540,6 +1637,21 @@ async fn run_review_gate(
             return GateDecision::Accept;
         }
     };
+    if let Some(rung) = review_ladder.iter().find(|r| {
+        Some(format!(
+            "{}/{}",
+            r.candidate.provider.as_str(),
+            r.candidate.model
+        )) == review_result.model_used
+    }) {
+        skills.consider(
+            original,
+            domain,
+            rung,
+            &review_result.raw_review,
+            checked && review_result.verdict.is_some(),
+        );
+    }
     all_fallbacks.extend(rev_fallbacks);
 
     // A critical finding is about to cost a rework round. A model with no

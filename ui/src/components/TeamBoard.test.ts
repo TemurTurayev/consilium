@@ -60,3 +60,24 @@ it('retains the original criteria across handoff without showing them as passed 
   expect(state.tasks[0].owner).toBe('b')
   expect(state.checks.has(8)).toBe(false)
 })
+it('explains skill decisions without changing the owner or status', () => {
+  const task = {
+    type: 'team_update' as const,
+    id: 5,
+    title: 'Export',
+    status: 'done',
+    owner: 'codex',
+    detail: 'low usage',
+  }
+  const state = board([
+    task,
+    {
+      ...task,
+      owner: 'Consilium',
+      status: 'skill',
+      detail: 'Retained v0',
+    },
+  ])
+  expect(state.tasks).toEqual([task])
+  expect(state.chat.at(-1)?.text).toContain('Retained v0')
+})

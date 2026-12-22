@@ -148,3 +148,37 @@ failed check overrides a model's acceptance.
 
 See the [four-call live comparison](../eval/team-pair/README.md) for executable
 answers, token accounting and the limitations of this sample.
+
+### Local Team skills
+
+Start the server and UI as above. Enable **Team experiment** and optionally **Learn skills** in Build. Learning starts off. Ordinary Team runs use the active method automatically. The chat shows the applied version, proposal, comparison and outcome. The WebSocket request for learning is `team_learn` with the same fields as `team`.
+
+Use an explicit model name and a project with a blocking test or build. Two narrow classes are supported. The matcher reads the planned subtask title and prompt, so preserve the contract when decomposing work.
+
+* Worker example — “Round integer thousandths to cents, ties away from zero.” The benchmark checks signed conversions including zero, ties and near boundaries.
+* Reviewer example — “Count unique nonempty pipe-separated ASCII fields, trim whitespace, ignore case.” Configure a reviewer. The diff must show a single Python file and a literal pipe split. The benchmark asks for bug or clean labels on Python patches covering whitespace, duplicates, empty fields and case.
+
+Each provider, configured model, role, class and suite revision has its own version. v0 uses trace and controls. A model can suggest one ordered combination of up to three built-in steps with a fixed reason code in its normal response. The library stores codes and scores. The host supplies all instruction text, labels and checks. Trial prompts contain synthetic cases and fixed method text only. Each trial uses a fresh temporary repository and the same model in advisory mode. Tool calls and file change events invalidate the trial. Use trusted adapters and projects. This is not OS-level isolation.
+
+The first eligible proposal after a passing project check gets up to four additional calls on successful completion, at most 60 seconds each and 180 seconds total within the remaining run budget. There is no separate monetary cap. Two batches of eight cases each include two controls per batch. Within each batch both versions receive the same cases, with order reversed on the second batch. The candidate must pass all 16 cases, both versions must pass all controls and each batch must show a quality improvement or both batches must show lower measured token use with a shorter method. Estimates cannot establish savings. Missing answers, errors and stale versions block promotion. Changes apply on subsequent runs.
+
+Inspect the local ledger in `~/.consilium/team-skills/library.sqlite` with the following commands from the repository root. Replace 12 with the active nonzero decision ID to restore its parent. Rollback adds an audit entry.
+
+```sh
+cargo run -p consilium -- skills
+cargo run -p consilium -- skills --rollback 12
+```
+
+Offline integration test with scripted adapters and a real Python check
+
+```sh
+cargo test -p consilium --test conduct_test team_review_learns
+```
+
+Optional live smoke test using a temporary library and up to five Claude calls including the suggestion
+
+```sh
+CONSILIUM_SKILL_LIVE=yes cargo test -p consilium --lib live_review_skill -- --ignored --nocapture
+```
+
+In a synthetic Claude Opus 5.5 pilot both methods scored 16/16 including 10 buggy and 6 clean diffs. The baseline used 10,753 tokens and the proposed normalize + trace method used 10,777. The baseline stayed active. Including the proposal the adapter reported 25,914 input and 1,152 output tokens. This tests classification on fixed examples. It cannot establish general review quality, future savings or correct routing for every phrasing. Matching is heuristic and provider aliases can change under the same name.

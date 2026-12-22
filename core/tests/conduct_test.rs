@@ -5110,3 +5110,94 @@ async fn team_fixed_acceptance_reaches_replacement_and_independent_reviewer() {
         }
     }
 }
+
+#[tokio::test]
+async fn team_review_learns_reloads_and_rolls_back() {
+    use consilium::orchestrator::{
+        skills,
+        team::{Session, SESSION},
+    };
+    let db = tempfile::tempdir().unwrap();
+    let task="Count unique pipe-separated ASCII fields, trim whitespace, ignore case and empty entries. PRIVATE_SOURCE";
+    for (i, model) in ["judge", "judge", "different", "judge"].iter().enumerate() {
+        let repo = temp_repo();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let plan =
+            serde_json::json!({"subtasks":[{"id":1,"title":"Parser","prompt":task}]}).to_string();
+        let conductor = RecordingSequenced::new(
+            Provider::Claude,
+            vec![
+                ScriptedAdapter::ok_with_text(Provider::Claude, &plan),
+                ScriptedAdapter::ok_with_text(Provider::Claude, &accept_json()),
+            ],
+            Arc::new(Mutex::new(vec![])),
+        );
+        let review = format!("{}\nSKILL: normalize | duplicates", review_clean_json());
+        let seq = [
+            review.as_str(),
+            "[0,0,1,0,1,1,0,1]",
+            "[1,0,1,0,1,1,0,1]",
+            "[1,0,1,1,0,1,1,0]",
+            "[0,0,1,1,0,1,1,0]",
+        ];
+        let reviewer = RecordingSequenced::new(
+            Provider::Gemini,
+            seq.iter()
+                .map(|s| ScriptedAdapter::ok_with_text(Provider::Gemini, s))
+                .collect(),
+            log.clone(),
+        );
+        let deps=ConductDeps{
+        conductor:solo_role_handle(Provider::Claude,"chief",Arc::new(conductor)),
+        workers:vec![solo_worker("writer",Provider::Codex,"writer",Arc::new(ScriptedAdapter{
+        pre_script:"echo \"def count(s): return len({p.strip().lower() for p in s.split('|') if p.strip()})\" > count.py".into(),
+        ..ScriptedAdapter::ok_with_text(Provider::Codex,"Implemented")}))],
+        supervisor:None,reviewer:Some(solo_role_handle(Provider::Gemini,model,Arc::new(reviewer))),arbiter:None,
+        verify:Some(VerifyConfig{test:Some("python3 -c \"from count import count; assert count('A| a| |B')==2\"".into()),build:None,lint:None,timeout_secs:None}),
+        memory:Default::default(),cross_family_review:false,cross_examine:true,max_replans:0,budget:None};
+        let out = skills::LEARN
+            .scope(
+                i == 0,
+                SESSION.scope(
+                    Some(Session {
+                        history_base: Some(db.path().into()),
+                    }),
+                    run_conduct(
+                        task,
+                        "",
+                        deps,
+                        &store(),
+                        repo.path().into(),
+                        TIMEOUT,
+                        &health(),
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.completed, vec![1]);
+        let calls = log.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            if i == 0 { 5 } else { 1 },
+            "{}",
+            out.transcript
+        );
+        assert_eq!(calls[0].0.contains("Separate splitting"), i == 1);
+        if i == 0 {
+            assert_eq!(out.transcript["skill_decision"]["outcome"], "accepted");
+            for (s, advisory, write) in &calls[1..] {
+                assert!(*advisory && !*write);
+                assert!(!s.contains("PRIVATE_SOURCE") && s.contains("Review eight"));
+            }
+            assert!(!skills::history(db.path())
+                .unwrap()
+                .to_string()
+                .contains("PRIVATE_SOURCE"));
+        }
+        if i == 2 {
+            skills::rollback(db.path(), 1).unwrap();
+            assert!(skills::rollback(db.path(), 1).is_err());
+        }
+    }
+}

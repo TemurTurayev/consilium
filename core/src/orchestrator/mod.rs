@@ -14,6 +14,7 @@ pub mod review;
 pub mod roles;
 pub mod routing;
 pub mod runner;
+pub mod skills;
 pub mod stagnation;
 pub mod team;
 pub mod team_context;

@@ -2,7 +2,7 @@ use super::{
     conduct::Subtask,
     council::CouncilMember,
     progress,
-    resilience::{run_with_failover, FailoverResult, ModelHealth},
+    resilience::{run_for_candidate, FailoverResult, ModelHealth},
 };
 use crate::{
     adapters::RunRequest,
@@ -189,15 +189,29 @@ impl Pool<'_> {
             .is_ok_and(|s| s.is_empty())
     }
     pub async fn draft(&self, w: &CouncilMember, prompt: String) -> Result<Draft> {
+        self.draft_with_method(w, prompt, None).await
+    }
+
+    pub(crate) async fn draft_with_method(
+        &self,
+        w: &CouncilMember,
+        prompt: String,
+        method: Option<(&Subtask, &super::skills::Library)>,
+    ) -> Result<Draft> {
         let dir = tempfile::tempdir()?;
         let tree = Tree(safety::create_detached_worktree(self.path, dir.path())?);
         let p = &tree.0.path;
-        let result = run_with_failover(
+        let result = run_for_candidate(
             &w.ladder,
             &w.label,
-            |model| RunRequest {
-                model,
-                prompt: prompt.clone(),
+            |c| RunRequest {
+                model: Some(c.model.clone()),
+                prompt: match method {
+                    Some((t, skills)) => {
+                        skills.decorate(t, super::skills::Domain::worker(t), c, prompt.clone())
+                    }
+                    None => prompt.clone(),
+                },
                 cwd: p.clone(),
                 write: true,
                 advisory: false,

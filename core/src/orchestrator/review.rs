@@ -1,5 +1,5 @@
 use super::prompts;
-use super::resilience::{run_with_failover, ModelHealth, Rung};
+use super::resilience::{run_for_candidate, ModelHealth, Rung};
 use super::runner::{run_to_completion, RunStatus};
 use crate::adapters::{Adapter, RunRequest};
 use crate::quota::QuotaStore;
@@ -133,16 +133,40 @@ pub async fn run_review_ladder(
     cwd: PathBuf,
     timeout: Duration,
 ) -> anyhow::Result<(ReviewResult, Vec<super::resilience::Fallback>)> {
+    review_with_method(
+        diff,
+        task,
+        ladder,
+        health,
+        quota,
+        cwd,
+        timeout,
+        |_, prompt| prompt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn review_with_method(
+    diff: &str,
+    task: Option<&str>,
+    ladder: &[Rung],
+    health: &ModelHealth,
+    quota: &QuotaStore,
+    cwd: PathBuf,
+    timeout: Duration,
+    decorate: impl Fn(&crate::config::ModelCandidate, String) -> String,
+) -> anyhow::Result<(ReviewResult, Vec<super::resilience::Fallback>)> {
     let prompt = match task.map(str::trim).filter(|task| !task.is_empty()) {
         Some(task) => prompts::diff_review_of_task(diff, task),
         None => prompts::diff_review(diff),
     };
-    let fo = run_with_failover(
+    let fo = run_for_candidate(
         ladder,
         "reviewer",
-        move |model| RunRequest {
-            prompt: prompt.clone(),
-            model,
+        move |c| RunRequest {
+            prompt: decorate(c, prompt.clone()),
+            model: Some(c.model.clone()),
             cwd: cwd.clone(),
             advisory: true,
             write: false,

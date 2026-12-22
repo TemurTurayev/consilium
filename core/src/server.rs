@@ -309,7 +309,8 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
         let _ = term_tx.send(serde_json::to_string(frame).unwrap_or_default());
     };
 
-    let team = matches!(req, SessionRequest::Team { .. });
+    let learn = matches!(req, SessionRequest::TeamLearn { .. });
+    let team = learn || matches!(req, SessionRequest::Team { .. });
     match req {
         SessionRequest::Cancel => {
             drop(tx);
@@ -335,7 +336,8 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                 error: "nothing to interject into: the first frame must describe a run".into(),
             });
         }
-        SessionRequest::Team { task, context, cwd }
+        SessionRequest::TeamLearn { task, context, cwd }
+        | SessionRequest::Team { task, context, cwd }
         | SessionRequest::Conduct { task, context, cwd } => {
             let root = state.launch_root.as_ref();
             let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| root.to_path_buf());
@@ -385,14 +387,17 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                             team.then(|| crate::orchestrator::team::Session {
                                 history_base: base.clone(),
                             }),
-                            run_conduct(
-                                &task,
-                                &context,
-                                deps,
-                                quota.as_ref(),
-                                cwd,
-                                timeout,
-                                &health,
+                            crate::orchestrator::skills::LEARN.scope(
+                                learn,
+                                run_conduct(
+                                    &task,
+                                    &context,
+                                    deps,
+                                    quota.as_ref(),
+                                    cwd,
+                                    timeout,
+                                    &health,
+                                ),
                             ),
                         )
                         .await;
@@ -427,7 +432,7 @@ async fn handle_session(socket: WebSocket, state: ServerState) {
                                 // A duplicate `conduct` frame or an unparseable
                                 // frame on an already-active run: ignored
                                 // (forward compat).
-                                Ok(SessionRequest::Team { .. } | SessionRequest::Conduct { .. }) | Err(_) => {}
+                                Ok(SessionRequest::TeamLearn{..} | SessionRequest::Team { .. } | SessionRequest::Conduct { .. }) | Err(_) => {}
                             }
                         }
                         // Unknown/non-text frames are ignored (forward compat).
