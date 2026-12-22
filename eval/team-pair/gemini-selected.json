@@ -1,0 +1,5 @@
+{
+  "cents": "(n + 5) // 10 if n >= 0 else -((5 - n) // 10)",
+  "page": "n // 24 + 1 if n >= 0 else 0",
+  "delay": "min(3000, 125 * (2 ** min(30, max(0, n - 1)))) if n >= 1 else 0"
+}

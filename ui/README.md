@@ -135,3 +135,16 @@ fact delivery and the fixture program, not live model quality. The 26% reduction
 applies to these initial worker inputs only. It excludes planning, tools,
 responses, retries and provider overhead. Scripted integration tests separately
 inspect actual worker and judge requests and exercise handoff and conflict stops.
+
+### Acceptance criteria and live comparison
+
+Team planning asks for one to three concrete input/outcome pairs per task in
+an optional `acceptance` array. The board displays the original criteria
+separately from check results. Replacements, the conductor and the configured
+reviewer receive the same criteria. No extra planning or judging call is added.
+Older plans without the array keep their original task instructions. Criteria
+are text only. Configured build and test commands are authoritative and a
+failed check overrides a model's acceptance.
+
+See the [four-call live comparison](../eval/team-pair/README.md) for executable
+answers, token accounting and the limitations of this sample.

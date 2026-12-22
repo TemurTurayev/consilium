@@ -5010,3 +5010,103 @@ async fn team_conflicting_contracts_halt_before_acceptance() {
     assert_eq!(out.completed, vec![1]);
     assert!(out.halted.unwrap().contains("Conflicting RULE"));
 }
+
+#[tokio::test]
+async fn team_fixed_acceptance_reaches_replacement_and_independent_reviewer() {
+    use consilium::orchestrator::team::{Session, SESSION};
+    let repo = temp_repo();
+    let criteria = ["Empty input returns zero.", "Boundary 5 returns 1."];
+    let plan=serde_json::json!({"subtasks":[{"id":1,"title":"price","prompt":"write answer","acceptance":criteria}]}).to_string();
+    let chief_log = Arc::new(Mutex::new(Vec::new()));
+    let review_log = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let ok = || ScriptedAdapter::ok_with_text(Provider::Claude, &accept_json());
+    let conductor = RecordingSequenced::new(
+        Provider::Claude,
+        vec![
+            ScriptedAdapter::ok_with_text(Provider::Claude, &plan),
+            ok(),
+            ok(),
+        ],
+        chief_log.clone(),
+    );
+    let worker = |model: &str, body: &str| {
+        solo_worker(
+            model,
+            Provider::Codex,
+            model,
+            Arc::new(RecordingAdapter::new(
+                ScriptedAdapter {
+                    pre_script: format!("echo {body} > answer"),
+                    ..ScriptedAdapter::ok_with_text(
+                        Provider::Codex,
+                        "All acceptance criteria and tests passed.",
+                    )
+                },
+                requests.clone(),
+            )),
+        )
+    };
+    let reviewer = RecordingAdapter::new(
+        ScriptedAdapter::ok_with_text(Provider::Gemini, &review_clean_json()),
+        review_log.clone(),
+    );
+    let deps = ConductDeps {
+        conductor: solo_role_handle(Provider::Claude, "chief", Arc::new(conductor)),
+        workers: vec![worker("a", "bad"), worker("b", "good")],
+        supervisor: None,
+        reviewer: Some(solo_role_handle(
+            Provider::Gemini,
+            "judge",
+            Arc::new(reviewer),
+        )),
+        arbiter: None,
+        verify: Some(VerifyConfig {
+            test: Some("grep -qx good answer".into()),
+            build: None,
+            lint: None,
+            timeout_secs: None,
+        }),
+        memory: Default::default(),
+        cross_family_review: false,
+        cross_examine: true,
+        max_replans: 0,
+        budget: None,
+    };
+    let out = SESSION
+        .scope(
+            Some(Session::default()),
+            run_conduct(
+                "price",
+                "",
+                deps,
+                &store(),
+                repo.path().into(),
+                TIMEOUT,
+                &health(),
+            ),
+        )
+        .await
+        .unwrap();
+    let attempts = &out.transcript["subtasks"][0]["attempts"];
+    assert_eq!(attempts[0]["verify"], "failed");
+    assert_eq!(attempts[0]["decision"], "rework");
+    assert_eq!(attempts[0]["worker"], "codex/a");
+    assert_eq!(attempts[1]["worker"], "codex/b");
+    assert_eq!(attempts[1]["verify"], "passed");
+    assert_eq!(out.completed, vec![1]);
+    assert_eq!(
+        out.transcript["acceptance"]["1"],
+        serde_json::json!(criteria)
+    );
+    let workers = requests.lock().unwrap();
+    let chief = chief_log.lock().unwrap();
+    let reviewer = review_log.lock().unwrap();
+    assert_eq!((workers.len(), chief.len(), reviewer.len()), (2, 3, 1));
+    assert!(chief[0].0.contains("acceptance array"));
+    for (prompt, _, _) in workers.iter().chain(&chief[1..]).chain(reviewer.iter()) {
+        for c in criteria {
+            assert!(prompt.contains(c), "{prompt}");
+        }
+    }
+}

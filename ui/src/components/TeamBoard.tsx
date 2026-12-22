@@ -9,6 +9,7 @@ type Line = { name: string; role: string; text: string; at?: number; id?: number
 export function board(events: AgentEvent[]) {
   const tasks = new Map<number, Update>()
   const chat: Line[] = []
+  const criteria = new Map<number, string[]>()
   const checks = new Map<number, string>()
   const reasons = new Map<number, string>()
   for (const e of events) {
@@ -16,6 +17,10 @@ export function board(events: AgentEvent[]) {
     if (e.type === 'operator_note') chat.push({ name: 'You', role: 'Received', text: e.text, at })
     if (e.type !== 'team_update') continue
     const { id, status, owner, detail, title } = e
+    if (status === 'criterion') {
+      criteria.set(id, [...(criteria.get(id) ?? []), detail])
+      continue
+    }
     if (status === 'context') {
       chat.push({ name: owner, role: 'Context', text: detail, at, id, kind: status })
       continue
@@ -55,7 +60,7 @@ export function board(events: AgentEvent[]) {
       kind: status,
     })
   }
-  return { tasks: [...tasks.values()], chat, checks, reasons }
+  return { tasks: [...tasks.values()], chat, checks, reasons, criteria }
 }
 const clock = (time?: number) =>
   time ? new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
@@ -81,7 +86,7 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
   const [outbox, setOutbox] = useState<Line[]>([])
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
-  const { tasks, chat, checks, reasons } = board(state.events)
+  const { tasks, chat, checks, reasons, criteria } = board(state.events)
   const running = state.phase === 'running' && state.connection !== 'closed'
   const ready = running && state.connection === 'open'
   const pending = [...outbox]
@@ -249,6 +254,16 @@ export function TeamBoard({ room, state, toggle, send, cancel, close }: Props) {
                 <strong>{t.title}</strong>
                 <div>{t.owner || 'Unassigned'}</div>
                 <small>Checks · {checks.get(t.id) || 'pending'}</small>
+                {criteria.has(t.id) && (
+                  <details>
+                    <summary>Acceptance criteria</summary>
+                    <ol>
+                      {criteria.get(t.id)?.map((item, i) => (
+                        <li key={i}>{item}</li>
+                      ))}
+                    </ol>
+                  </details>
+                )}
                 {reasons.has(t.id) && (
                   <details>
                     <summary>Why this owner?</summary>

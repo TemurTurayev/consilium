@@ -1,0 +1,26 @@
+[
+  {
+    "file": "claude-full.json",
+    "input": 3962,
+    "output": 357,
+    "thinking": 259
+  },
+  {
+    "file": "claude-selected.json",
+    "input": 2906,
+    "output": 334,
+    "thinking": 248
+  },
+  {
+    "file": "gemini-full.json",
+    "input": 28105,
+    "output": 3083,
+    "thinking": 2994
+  },
+  {
+    "file": "gemini-selected.json",
+    "input": 27067,
+    "output": 4226,
+    "thinking": 4132
+  }
+]

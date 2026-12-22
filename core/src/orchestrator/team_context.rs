@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct Context {
+    pub(crate) criteria: BTreeMap<u32, Vec<String>>,
     accepted: BTreeMap<u32, Vec<u32>>,
     // Keep reports and decisions separate from the bulk patch. A report can
     // define a contract even when the planner omitted the dependency edge.
@@ -98,6 +99,57 @@ fn uncertain(text: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
+// A question mark in code or an identifier such as security_risk is not a
+// warning. Preserve explicit warnings, including those in comments.
+fn external_warning(patch: &str) -> bool {
+    patch.lines().any(|line| {
+        let lower = line.to_lowercase();
+        let content = lower.trim_start_matches(['+', '-', ' ', '\t']);
+        if (content.starts_with("//") || content.starts_with('#') || content.starts_with("/*"))
+            && uncertain(content)
+        {
+            return true;
+        }
+        let body = lower.trim_start_matches(['+', '-', ' ', '/', '*', '#', '!']);
+        [
+            "risk:",
+            "critical:",
+            "warning:",
+            "unsure:",
+            "disagree:",
+            "риск:",
+            "важно:",
+        ]
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
+            || lower
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| {
+                    matches!(
+                        word,
+                        "critical" | "blocker" | "uncertain" | "criticality" | "критично"
+                    )
+                })
+    })
+}
+
+fn mentions_path(request: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    request.match_indices(path).any(|(i, _)| {
+        let part = |c: char| c.is_alphanumeric() || "/_.-".contains(c);
+        let suffix = &request[i + path.len()..];
+        let before = &request[..i];
+        let prefix = before.strip_suffix("./").unwrap_or(before);
+        !prefix.chars().next_back().is_some_and(part)
+            && (!suffix.chars().next().is_some_and(part)
+                || suffix
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace)))
+    })
+}
+
 pub fn planning_notes(notes: &[String], open: &[String]) -> String {
     notes
         .iter()
@@ -141,7 +193,45 @@ pub fn conflicting_rules(text: &str) -> bool {
     false
 }
 
+pub const PLAN_REQUIREMENTS: &str = concat!(
+    "\nFor each subtask also include an acceptance array of 1–3 short strings. ",
+    "Each must name a concrete input or condition and an observable expected outcome. ",
+    "Include a boundary case. These are criteria, not executable commands."
+);
+
 impl Context {
+    /// Decode criteria with the exact plan that supplied them. Keep the public
+    /// Plan and Subtask APIs unchanged for callers constructing literals.
+    pub fn parse_plan(&mut self, raw: &str, enabled: bool) -> Option<super::conduct::Plan> {
+        if !enabled {
+            return super::conduct::parse_plan(raw);
+        }
+        #[derive(serde::Deserialize)]
+        struct Draft {
+            subtasks: Vec<Item>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Item {
+            #[serde(flatten)]
+            task: Subtask,
+            #[serde(default)]
+            acceptance: Vec<String>,
+        }
+        let draft = super::json_extract::extract_json_object::<Draft>(raw)?;
+        let mut tasks = Vec::new();
+        for Item { task, acceptance } in draft.subtasks {
+            let criteria: Vec<_> = acceptance
+                .into_iter()
+                .filter(|v| !v.trim().is_empty())
+                .collect();
+            if !criteria.is_empty() {
+                self.criteria.entry(task.id).or_insert(criteria);
+            }
+            tasks.push(task);
+        }
+        Some(super::conduct::Plan { subtasks: tasks })
+    }
+
     pub fn record(&mut self, id: u32, entry: String) {
         if entry.contains("[truncated]") {
             self.incomplete.insert(id);
@@ -264,14 +354,20 @@ impl Context {
         if self.incomplete.iter().any(|&id| allowed(id)) {
             reasons.push("incomplete report or diff");
         }
-        let request = format!("{goal} {global} {} {operator}", task.prompt);
+        let criteria = self.criteria.get(&task.id);
+        let request = format!(
+            "{goal} {global} {} {operator} {} {}",
+            task.prompt,
+            task.depends_note,
+            criteria.map(|items| items.join(" ")).unwrap_or_default()
+        );
         if self.patches.iter().any(|(id, patch)| {
             allowed(*id)
                 && !ids.contains(id)
                 && patch
                     .lines()
                     .filter_map(|line| line.strip_prefix("+++ b/"))
-                    .any(|path| !path.is_empty() && request.contains(path))
+                    .any(|path| mentions_path(&request, path))
         }) {
             reasons.push("referenced file outside declared dependencies");
         }
@@ -283,13 +379,13 @@ impl Context {
             reasons.push("explicit contract");
         }
         if task.prompt.trim().is_empty()
+            || criteria.is_some_and(|items| items.iter().any(|item| uncertain(item)))
             || [goal, global, &task.prompt, &task.depends_note, &operator]
                 .into_iter()
                 .any(uncertain)
-            || self
-                .patches
-                .iter()
-                .any(|(id, patch)| allowed(*id) && uncertain(patch))
+            || self.patches.iter().any(|(id, patch)| {
+                allowed(*id) && (ids.contains(id) && uncertain(patch) || external_warning(patch))
+            })
             || risks.iter().any(|(_, r)| uncertain(r))
             || self
                 .history
@@ -303,6 +399,12 @@ impl Context {
             "Goal: {goal}\nGlobal constraints: {global}\nCurrent #{}: {}",
             task.id, task.prompt
         );
+        if let Some(criteria) = criteria {
+            result.push_str("\nAcceptance criteria (check against evidence, not self-reports):");
+            for (i, c) in criteria.iter().enumerate() {
+                result.push_str(&format!("\n{}. {c}", i + 1));
+            }
+        }
         if !reasons.is_empty() {
             let why = format!("Expanded allowed context: {}", reasons.join(", "));
             post(task, "Consilium", "context", &why);
@@ -371,6 +473,34 @@ mod tests {
             depends_note: String::new(),
             depends_on: deps.to_vec(),
         }
+    }
+
+    #[test]
+    fn unrelated_patch_keywords_and_filename_suffix_do_not_expand_scope() {
+        let mut c = Context::default();
+        c.accept(
+            &task(4, &[]),
+            "theme",
+            "+++ b/amount.rs\n+let security_risk = color.required()?;",
+            "passed",
+        );
+        let mut t = task(5, &[]);
+        t.prompt = "Change total_amount.rs".into();
+        assert!(!c
+            .project(&t, "goal", "", &[], &[])
+            .contains("security_risk"));
+        assert!(mentions_path("Inspect ./amount.rs.", "amount.rs"));
+        assert!(!mentions_path("Inspect amount.rs.old", "amount.rs"));
+        assert!(external_warning("+  // Risk: schema changed"));
+        assert!(external_warning("+# CRITICAL: review"));
+        assert!(external_warning("+// Does this change privacy guarantees?"));
+        t.prompt = "Change amount.rs".into();
+        assert!(c
+            .project(&t, "goal", "", &[], &[])
+            .contains("security_risk"));
+        assert!(c
+            .project(&task(6, &[]), "critical", "", &[], &[])
+            .contains("security_risk"));
     }
 
     #[test]
@@ -623,3 +753,6 @@ mod tests {
         assert!(defects("hundredths clamp negatives") > 0);
     }
 }
+
+#[cfg(test)]
+mod live_pair;

@@ -1,0 +1,5 @@
+{
+  "cents": "(abs(n)+5)//10 if n >= 0 else -((abs(n)+5)//10)",
+  "page": "n//24+1 if n >= 0 else 0",
+  "delay": "0 if n < 1 else min(3000, 125*2**min(n-1, 30))"
+}

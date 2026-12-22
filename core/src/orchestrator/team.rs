@@ -27,7 +27,11 @@ pub fn post(t: &Subtask, owner: &str, status: &str, detail: &str) {
         title: t.title.clone(),
         owner: owner.into(),
         status: status.into(),
-        detail: detail.chars().take(320).collect(),
+        detail: if status == "criterion" {
+            detail.to_owned()
+        } else {
+            detail.chars().take(320).collect()
+        },
     })
 }
 

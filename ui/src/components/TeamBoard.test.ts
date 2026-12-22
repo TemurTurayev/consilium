@@ -41,3 +41,22 @@ it('explains expanded context without changing the owner or status', () => {
   expect(state.tasks).toEqual([task])
   expect(state.chat.at(-1)?.text).toContain('risk or ambiguity')
 })
+
+it('retains the original criteria across handoff without showing them as passed checks', () => {
+  const task = {
+    type: 'team_update' as const,
+    id: 8,
+    title: 'Price',
+    status: 'criterion',
+    owner: 'planner',
+    detail: '5 rounds to 1',
+  }
+  const state = board([
+    task,
+    { ...task, owner: 'a', status: 'working' },
+    { ...task, owner: 'b', status: 'handoff' },
+  ])
+  expect(state.criteria.get(8)).toEqual(['5 rounds to 1'])
+  expect(state.tasks[0].owner).toBe('b')
+  expect(state.checks.has(8)).toBe(false)
+})

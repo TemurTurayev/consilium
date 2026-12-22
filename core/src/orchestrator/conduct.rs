@@ -294,11 +294,14 @@ pub async fn run_conduct(
     // two conductor-facing call sites below.
     let mut operator_notes: Vec<String> = Vec::new();
     let decompose_fo = {
-        let prompt = prompts::conduct_decompose(
+        let mut prompt = prompts::conduct_decompose(
             task,
             context,
             mem_operator_notes(mem_on, &operator_notes, ledger_cap).as_deref(),
         );
+        if enabled {
+            prompt.push_str(super::team_context::PLAN_REQUIREMENTS);
+        }
         let cwd2 = cwd.clone();
         run_with_failover(
             &conductor_ladder,
@@ -317,7 +320,8 @@ pub async fn run_conduct(
         .await?
     };
     all_fallbacks.extend(decompose_fo.fallbacks);
-    let mut plan = parse_plan(&decompose_fo.outcome.final_text)
+    let mut plan = knowledge
+        .parse_plan(&decompose_fo.outcome.final_text, enabled)
         .filter(|p| !p.subtasks.is_empty())
         .ok_or_else(|| anyhow::anyhow!("conductor produced no plan"))?;
 
@@ -387,6 +391,16 @@ pub async fn run_conduct(
                         "queued",
                         &format!("Needs {:?}", plan.subtasks[i].depends_on),
                     );
+                    if let Some(criteria) = knowledge.criteria.get(&plan.subtasks[i].id) {
+                        for item in criteria {
+                            team::post(
+                                &plan.subtasks[i],
+                                &decompose_fo.model_used,
+                                "criterion",
+                                item,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1238,13 +1252,16 @@ pub async fn run_conduct(
             } else {
                 mem_operator_notes(mem_on, &operator_notes, ledger_cap)
             };
-            let prompt = prompts::conduct_replan(
+            let mut prompt = prompts::conduct_replan(
                 task,
                 context,
                 &completed_summary,
                 &reason,
                 planning_notes.as_deref(),
             );
+            if enabled {
+                prompt.push_str(super::team_context::PLAN_REQUIREMENTS);
+            }
             let cwd2 = cwd.clone();
             run_with_failover(
                 &conductor_ladder,
@@ -1266,8 +1283,9 @@ pub async fn run_conduct(
         match replan_fo {
             Ok(fo) => {
                 all_fallbacks.extend(fo.fallbacks);
-                if let Some(p) =
-                    parse_plan(&fo.outcome.final_text).filter(|p| !p.subtasks.is_empty())
+                if let Some(p) = knowledge
+                    .parse_plan(&fo.outcome.final_text, enabled)
+                    .filter(|p| !p.subtasks.is_empty())
                 {
                     plan = p;
                     replans.push(serde_json::json!({
@@ -1316,6 +1334,7 @@ pub async fn run_conduct(
     });
 
     if enabled {
+        transcript["acceptance"] = serde_json::json!(knowledge.criteria);
         transcript["open_points"] = serde_json::json!(discussion.open);
     }
     Ok(ConductOutcome {
