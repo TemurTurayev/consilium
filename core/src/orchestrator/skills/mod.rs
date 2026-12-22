@@ -78,15 +78,66 @@ impl Method {
 pub(crate) enum Domain {
     Numbers,
     Review,
+    Page,
+    Retry,
+    Usage,
 }
 impl Domain {
+    const ALL: [Self; 5] = [
+        Self::Numbers,
+        Self::Review,
+        Self::Page,
+        Self::Retry,
+        Self::Usage,
+    ];
+    // Match the entire computation contract, never a keyword in a title,
+    // a quoted example, an unrelated instruction or a patch.
+    fn contract(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Page => "Count rows on a one-based page given total rows, page size and page number.",
+            Self::Retry => "Compute exponential retry delay in seconds given base seconds and zero-based retry index, doubling with a 60 second cap and no jitter.",
+            Self::Usage => "Sum input and output tokens for provider A since the inclusive cutoff given cutoff and rows of provider, timestamp, input, output.",
+            _ => return None,
+        })
+    }
+
     fn name(self) -> &'static str {
         match self {
+            Self::Page => "worker-page-rows",
+            Self::Retry => "worker-retry-seconds",
+            Self::Usage => "worker-provider-usage",
             Self::Numbers => "worker-mills-cents",
             Self::Review => "review-python-pipe",
         }
     }
+    fn valid_input(self, input: &str) -> bool {
+        type UsageInput = (u32, Vec<(String, u32, u32, u32)>);
+        match self {
+            Self::Page => serde_json::from_str::<[u32; 3]>(input)
+                .is_ok_and(|[_, size, page]| size > 0 && page > 0),
+            Self::Retry => {
+                serde_json::from_str::<[u32; 2]>(input).is_ok_and(|[_, index]| index <= 31)
+            }
+            Self::Usage => serde_json::from_str::<UsageInput>(input)
+                .is_ok_and(|(_, rows)| rows.iter().all(|r| matches!(r.0.as_str(), "A" | "B"))),
+            _ => false,
+        }
+    }
+
     pub fn worker(t: &Subtask) -> Option<Self> {
+        let prompt = t.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (instruction, input) = prompt
+            .split_once(" Input: ")
+            .map_or((prompt.as_str(), None), |(a, b)| (a, Some(b)));
+        for domain in Self::ALL {
+            if let Some(contract) = domain.contract() {
+                if instruction.eq_ignore_ascii_case(contract) {
+                    return input
+                        .map_or(true, |v| domain.valid_input(v))
+                        .then_some(domain);
+                }
+            }
+        }
         let task = format!("{} {}", t.title, t.prompt).to_lowercase();
         let has = |words: &[&str]| {
             task.split(|c: char| !c.is_alphanumeric())
@@ -187,7 +238,7 @@ impl Library {
             if rung.candidate.model.is_empty() || rung.candidate.model == "default" {
                 continue;
             }
-            for domain in [Domain::Numbers, Domain::Review] {
+            for domain in Domain::ALL {
                 let key = scope(&rung.candidate, domain);
                 heads.insert(key.clone(), store::head(&db, &key)?);
             }
@@ -362,6 +413,46 @@ mod tests {
             depends_note: String::new(),
         }
     }
+    #[test]
+    fn exact_contracts_reject_near_misses_and_unrelated_work() {
+        for (domain, valid, bad, word, other) in [
+            (
+                Domain::Page,
+                "[13,5,3]",
+                "[13,5,0]",
+                "one-based",
+                "zero-based",
+            ),
+            (Domain::Retry, "[2,5]", "[2,-1]", "60 second", "30 second"),
+            (
+                Domain::Usage,
+                r#"[10,[["A",10,3,2]]]"#,
+                r#"[10,[["A",10,-1,2]]]"#,
+                "inclusive",
+                "exclusive",
+            ),
+        ] {
+            let rule = domain.contract().unwrap();
+            let t = task(&format!("{rule} Input: {valid}"));
+            assert_eq!(Domain::worker(&t), Some(domain));
+            assert_eq!(
+                Domain::reviewer(&t, "+++ b/test.py\n+parts=s.split('|')"),
+                None
+            );
+            for wrong in [
+                rule.replace(word, other),
+                format!("{rule} Input: {bad}"),
+                format!("Translate this: {rule}"),
+                format!("{rule} Input: {valid} Also refactor UI"),
+            ] {
+                assert_eq!(Domain::worker(&task(&wrong)), None);
+            }
+            let mut unrelated = task("Review retry and pagination documentation");
+            unrelated.title = rule.into();
+            assert_eq!(Domain::worker(&unrelated), None);
+        }
+    }
+
     #[test]
     fn narrow_matching_and_closed_vocabulary() {
         let numbers = task("Round mills to cents, ties away from zero");

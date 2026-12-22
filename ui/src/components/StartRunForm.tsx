@@ -75,7 +75,7 @@ export function StartRunForm({ onStart, onDemo, onCancel, disabled }: Props) {
       {team && (
         <label>
           <input type="checkbox" checked={learn} disabled={disabled} onChange={(e) => setLearn(e.target.checked)} />{' '}
-          Learn skills · up to 4 extra calls after checks pass. Supports rounding mills to cents and Python pipe-field reviews.
+          Learn skills · up to 4 extra calls after checks pass. Supports page counts, retry delays, provider usage, rounding and Python pipe-field reviews.
         </label>
       )}
       <label className="field">

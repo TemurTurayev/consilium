@@ -153,12 +153,22 @@ answers, token accounting and the limitations of this sample.
 
 Start the server and UI as above. Enable **Team experiment** and optionally **Learn skills** in Build. Learning starts off. Ordinary Team runs use the active method automatically. The chat shows the applied version, proposal, comparison and outcome. The WebSocket request for learning is `team_learn` with the same fields as `team`.
 
-Use an explicit model name and a project with a blocking test or build. Two narrow classes are supported. The matcher reads the planned subtask title and prompt, so preserve the contract when decomposing work.
+Use an explicit model name and a project with a blocking test or build. Five narrow classes are supported. The matcher reads the planned subtask title and prompt, so preserve the contract when decomposing work.
 
 * Worker example — “Round integer thousandths to cents, ties away from zero.” The benchmark checks signed conversions including zero, ties and near boundaries.
 * Reviewer example — “Count unique nonempty pipe-separated ASCII fields, trim whitespace, ignore case.” Configure a reviewer. The diff must show a single Python file and a literal pipe split. The benchmark asks for bug or clean labels on Python patches covering whitespace, duplicates, empty fields and case.
 
-Each provider, configured model, role, class and suite revision has its own version. v0 uses trace and controls. A model can suggest one ordered combination of up to three built-in steps with a fixed reason code in its normal response. The library stores codes and scores. The host supplies all instruction text, labels and checks. Trial prompts contain synthetic cases and fixed method text only. Each trial uses a fresh temporary repository and the same model in advisory mode. Tool calls and file change events invalidate the trial. Use trusted adapters and projects. This is not OS-level isolation.
+Three further worker contracts cover calculations used in pagination, retry scheduling and quota reporting. For these, ask the conductor to preserve one of the following subtask prompts exactly. The optional JSON input can instead be supplied in task context. Provide output destination and verification separately. A title alone or a modified rule cannot select these methods.
+
+```text
+Count rows on a one-based page given total rows, page size and page number. Input: [13,5,3]
+Compute exponential retry delay in seconds given base seconds and zero-based retry index, doubling with a 60 second cap and no jitter. Input: [2,5]
+Sum input and output tokens for provider A since the inclusive cutoff given cutoff and rows of provider, timestamp, input, output. Input: [10,[["A",10,3,2],["B",12,1,2]]]
+```
+
+Expected results are 3 rows, 60 seconds and 5 tokens respectively. Use nonnegative integers, positive page sizes and page numbers, retry indices 0–31 and providers A/B. Repeated usage rows count separately. Trials check empty and partial pages, exact and exceeded delay caps, boundary timestamps, duplicates and unrelated providers. They measure arithmetic and aggregation, with no evidence for general changes to production code. The optional input is never reused in trials.
+
+Each provider, configured model, role, class and suite revision has its own version. This update changes the suite fingerprint. Older decisions remain visible, while the updated suite starts at v0 until revalidated. v0 uses trace and controls. A model can suggest one ordered combination of up to three built-in steps with a fixed reason code in its normal response. The library stores codes and scores. The host supplies all instruction text, labels and checks. Trial prompts contain synthetic cases and fixed method text only. Each trial uses a fresh temporary repository and the same model in advisory mode. Tool calls and file change events invalidate the trial. Use trusted adapters and projects. This is not OS-level isolation.
 
 The first eligible proposal after a passing project check gets up to four additional calls on successful completion, at most 60 seconds each and 180 seconds total within the remaining run budget. There is no separate monetary cap. Two batches of eight cases each include two controls per batch. Within each batch both versions receive the same cases, with order reversed on the second batch. The candidate must pass all 16 cases, both versions must pass all controls and each batch must show a quality improvement or both batches must show lower measured token use with a shorter method. Estimates cannot establish savings. Missing answers, errors and stale versions block promotion. Changes apply on subsequent runs.
 
@@ -173,6 +183,7 @@ Offline integration test with scripted adapters and a real Python check
 
 ```sh
 cargo test -p consilium --test conduct_test team_review_learns
+cargo test -p consilium --test conduct_test team_worker_skills
 ```
 
 Optional live smoke test using a temporary library and up to five Claude calls including the suggestion

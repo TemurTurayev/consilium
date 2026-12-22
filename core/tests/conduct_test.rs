@@ -5201,3 +5201,120 @@ async fn team_review_learns_reloads_and_rolls_back() {
         }
     }
 }
+
+#[tokio::test]
+async fn team_worker_skills_are_scoped_across_runs() {
+    use consilium::orchestrator::{
+        skills,
+        team::{Session, SESSION},
+    };
+    let db = tempfile::tempdir().unwrap();
+    // Independently calculated labels, including two controls per batch.
+    let cases=[
+        ("Count rows on a one-based page given total rows, page size and page number.",
+        "worker-page-rows","bounds","Check both sides", [0,5,0,3,1,4,10,0],[1,4,2,0,0,9,4,0],"13 5 3",3),
+        ("Compute exponential retry delay in seconds given base seconds and zero-based retry index, doubling with a 60 second cap and no jitter.",
+        "worker-retry-seconds","units","Write down input",[2,32,60,60,60,60,0,10],[32,60,60,60,0,60,3,60],"2 5",60),
+        ("Sum input and output tokens for provider A since the inclusive cutoff given cutoff and rows of provider, timestamp, input, output.",
+        "worker-provider-usage","controls","Check the proposed result",[7,2,11,7,0,11,11,0],[5,11,5,11,15,0,15,0],"10 [[A,10,3,2],[B,12,1,2]]",5),
+    ];
+    for learn in [true, false] {
+        for (task, domain, method, phrase, a, b, input, answer) in cases {
+            let repo = temp_repo();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let plan=serde_json::json!({"subtasks":[{"id":1,"title":"Write answer to result","prompt":task}]}).to_string();
+            let conductor = RecordingSequenced::new(
+                Provider::Claude,
+                vec![
+                    ScriptedAdapter::ok_with_text(Provider::Claude, &plan),
+                    ScriptedAdapter::ok_with_text(Provider::Claude, &accept_json()),
+                ],
+                Arc::new(Mutex::new(vec![])),
+            );
+            let mut steps = vec![ScriptedAdapter {
+                pre_script: format!("echo {answer} > result"),
+                ..ScriptedAdapter::ok_with_text(
+                    Provider::Codex,
+                    &format!("Computed.\nSKILL: {method} | boundary"),
+                )
+            }];
+            for (mut vector, miss) in [(a, true), (a, false), (b, false), (b, true)] {
+                if miss {
+                    vector[0] += 1;
+                }
+                steps.push(ScriptedAdapter::ok_with_text(
+                    Provider::Codex,
+                    &format!("{vector:?}"),
+                ));
+            }
+            let worker = RecordingSequenced::new(Provider::Codex, steps, log.clone());
+            let deps = ConductDeps {
+                conductor: solo_role_handle(Provider::Claude, "chief", Arc::new(conductor)),
+                workers: vec![solo_worker(
+                    "writer",
+                    Provider::Codex,
+                    "writer",
+                    Arc::new(worker),
+                )],
+                supervisor: None,
+                reviewer: None,
+                arbiter: None,
+                verify: Some(VerifyConfig {
+                    test: Some(format!("grep -qx {answer} result")),
+                    build: None,
+                    lint: None,
+                    timeout_secs: None,
+                }),
+                memory: Default::default(),
+                cross_family_review: false,
+                cross_examine: true,
+                max_replans: 0,
+                budget: None,
+            };
+            let context = format!("PRIVATE_INPUT {input}");
+            let out = skills::LEARN
+                .scope(
+                    learn,
+                    SESSION.scope(
+                        Some(Session {
+                            history_base: Some(db.path().into()),
+                        }),
+                        run_conduct(
+                            task,
+                            &context,
+                            deps,
+                            &store(),
+                            repo.path().into(),
+                            TIMEOUT,
+                            &health(),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.completed, vec![1]);
+            let calls = log.lock().unwrap();
+            assert_eq!(calls.len(), if learn { 5 } else { 1 }, "{}", out.transcript);
+            if learn {
+                assert!(calls[0].0.contains("Method: Trace one ordinary"));
+                let decision = &out.transcript["skill_decision"];
+                assert_eq!(decision["outcome"], "accepted", "{decision}");
+                assert!(decision["scope"].as_str().unwrap().contains(domain));
+                for (s, advisory, write) in &calls[1..] {
+                    assert!(
+                        *advisory && !*write && !s.contains("PRIVATE_INPUT") && s.contains(task)
+                    );
+                }
+            } else {
+                assert!(calls[0].0.contains(&format!("Method: {phrase}")));
+            }
+        }
+    }
+    assert_eq!(
+        skills::history(db.path()).unwrap()["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

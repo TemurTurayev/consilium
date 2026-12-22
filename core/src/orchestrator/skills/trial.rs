@@ -28,6 +28,92 @@ struct Batch {
 fn fixture(domain: Domain, round: usize) -> Batch {
     let second = round == 1;
     match domain {
+        Domain::Page => {
+            let inputs: [[i64; 3]; SIZE] = if second {
+                [
+                    [11, 5, 3],
+                    [12, 4, 3],
+                    [2, 5, 1],
+                    [9, 1, 10],
+                    [0, 2, 2],
+                    [999, 10, 100],
+                    [8, 4, 1],
+                    [8, 4, 3],
+                ]
+            } else {
+                [
+                    [0, 5, 1],
+                    [10, 5, 2],
+                    [10, 5, 3],
+                    [13, 5, 3],
+                    [1, 1, 1],
+                    [4, 10, 1],
+                    [21, 10, 2],
+                    [1, 5, 2],
+                ]
+            };
+            Batch {
+                task: format!("{} Inputs {inputs:?}.", domain.contract().unwrap()),
+                expected: inputs
+                    .map(|[total, size, page]| (total - (page - 1) * size).clamp(0, size)),
+            }
+        }
+        Domain::Retry => {
+            let inputs: [[u32; 2]; SIZE] = if second {
+                [
+                    [1, 5],
+                    [1, 6],
+                    [15, 2],
+                    [16, 2],
+                    [0, 12],
+                    [61, 0],
+                    [3, 0],
+                    [20, 5],
+                ]
+            } else {
+                [
+                    [2, 0],
+                    [2, 4],
+                    [2, 5],
+                    [30, 1],
+                    [31, 1],
+                    [75, 0],
+                    [0, 3],
+                    [5, 1],
+                ]
+            };
+            Batch {
+                task: format!("{} Inputs {inputs:?}.", domain.contract().unwrap()),
+                expected: inputs.map(|[base, index]| (i64::from(base) << index).min(60)),
+            }
+        }
+        Domain::Usage => {
+            type Row = (&'static str, i64, i64, i64);
+            let rows: &[Row] = if second {
+                &[
+                    ("A", 9, 1, 2),
+                    ("B", 12, 99, 1),
+                    ("A", 12, 0, 5),
+                    ("A", 9, 1, 2),
+                    ("A", 7, 4, 0),
+                ]
+            } else {
+                &[
+                    ("B", 10, 90, 9),
+                    ("A", 10, 3, 2),
+                    ("A", 8, 0, 4),
+                    ("A", 11, 2, 0),
+                    ("B", 18, 1, 1),
+                ]
+            };
+            let cutoffs = if second {
+                [12, 9, 10, 8, 7, 13, 0, 20]
+            } else {
+                [10, 11, 8, 9, 12, 7, 0, 20]
+            };
+            Batch{task:format!("{} Count repeated rows separately. Shared rows {}. Cutoffs in order {cutoffs:?}.",domain.contract().unwrap(),json!(rows)),
+                expected:cutoffs.map(|since| rows.iter().filter(|r| r.0=="A" && r.1>=since).map(|r|r.2+r.3).sum())}
+        }
         Domain::Numbers => {
             let ns: [i64; SIZE] = if second {
                 [-15, 24, -1, 25, 999995, -26, 20, 0]
@@ -260,6 +346,40 @@ pub(super) async fn compare(
 mod tests {
     use super::*;
     use VerificationStatus::{Failed, NotRun, Passed};
+    #[test]
+    fn cheaper_wrong_worker_methods_never_win() {
+        for domain in [Domain::Page, Domain::Retry, Domain::Usage] {
+            for round in 0..ROUNDS {
+                let b = fixture(domain, round);
+                let good = score(&b, &json!(b.expected).to_string(), 100, false).unwrap();
+                for index in 0..SIZE {
+                    let mut wrong = b.expected;
+                    wrong[index] += 1;
+                    let bad = score(&b, &json!(wrong).to_string(), 5, false).unwrap();
+                    let mut pairs = vec![[good.clone(), good.clone()]; ROUNDS];
+                    for pair in &mut pairs {
+                        pair[1].tokens = 5;
+                    }
+                    pairs[round][1] = bad;
+                    let (ok, reason) = decide(
+                        &Method::default(),
+                        &Method::parse("bounds").unwrap(),
+                        &pairs,
+                    );
+                    assert!(!ok);
+                    assert_eq!(
+                        reason,
+                        if index >= SIZE - CONTROLS {
+                            "control failed"
+                        } else {
+                            "scenario regression"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn each_case_and_control_is_a_veto() {
         let ok = Score {
